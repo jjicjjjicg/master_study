@@ -98,10 +98,10 @@ DEFAULT_PARAMS = dict(
     PO_FLEX = 0.2,               # N-eq 실행 중 extension 시 FLEX(source) 풀기 지령 (0 = 끔)
     PO_EXT  = 0.2,               # N-eq 실행 중 flexion  시 EXT(source)  풀기 지령 (0 = 끔)
     T_BASE = 0.0,                # N 실행 중 상시 기본장력 (기본 0: antagonist 방해 최소화)
-    T_CAL_F  =3.0, T_CAL_E = 3.0,   # N sweep 당김 장력 (지도 기준 장력, 고정 권장) — 사람 손: Ext 4~6 N
+    T_CAL_F  =5.0, T_CAL_E = 5.0,   # N sweep 당김 장력 (지도 기준 장력, 고정 권장) — 사람 손: Ext 4~6 N
     T_PRE = 0.0,                # N sweep 반대쪽 팽팽 유지 장력
-    T_PAYOUT = 0.2,             # N-eq sweep extension 중 FLEX 스풀 풀기 지령
-    T_PAYOUT_E = 0.1,           # N-eq sweep flexion   중 EXT  스풀 풀기 지령
+    T_PAYOUT = 0.3,             # N-eq sweep extension 중 FLEX 스풀 풀기 지령
+    T_PAYOUT_E = 0.2,           # N-eq sweep flexion   중 EXT  스풀 풀기 지령
     EXT_RAMP_NPS = 1.0,         # N/s  sweep 폄(force 단계): EXT 장력을 T_CAL_E 까지 올리는 속도
     EXT_PASSIVE_MAX_S = 8.0,    # s    sweep 폄(passive 단계): 장갑 탄성으로 펴지길 기다리는 최대 시간
 )

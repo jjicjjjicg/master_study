@@ -9,3 +9,22 @@ recordings/
 # Python cache
 __pycache__/
 *.pyc
+# Measurement data and experiment records (large; kept local)
+results/
+sd_results/
+sd_logs/
+run_logs/
+**/analysis/run_*/
+*.npz
+depth_*/
+
+# Camera image samples
+**/color_select/**/*.png
+**/color_select/*.png
+**/color_select/maskview/
+**/color_select/**/*.jpg
+
+# Paper drafts, figures and slides (unpublished; kept local)
+paper_figures/
+논문정리_*.md
+발표자료/

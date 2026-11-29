@@ -1,0 +1,948 @@
+"""
+common_hand_geom.py — 손가락 3D 계산 (카메라 없이 동작하는 순수 계산 부분).
+
+  1) fuse        : 한 손·한 색에서 카메라 2대가 본 마커들을 합침
+                   - 두 카메라가 같은 마커를 보면 → 두 광선의 삼각측량 (구 중심, 가장 정확)
+                   - 한 카메라만 보면 → 그 카메라 depth (표면) + 마커 반지름만큼 안쪽 = 구 중심
+  2) order_chain : 같은 색 마커들을 손끝 → 뿌리 순서로 정렬
+                   - 처음: 마커를 잇는 길이가 가장 짧은 순서 + 손 중심(또는 손등 기준)에서 먼 끝 = 손끝
+                   - 이후: 직전 프레임 위치와 가장 잘 맞는 순서 (번호가 바뀌지 않게)
+  3) finger_angles: 관절 굽힘각 = 앞 마디 방향과 뒤 마디 방향 사이 각도 (0° = 쭉 폄)
+                   뿌리 관절(MCP)은 손등 기준점이 있어야 계산됨 (손등 → MCP 방향 = 손바닥뼈 방향)
+  4) HandModel   : 손 하나의 상태 (마커 번호 유지, 떨림 줄이기, 잠깐 가려져도 유지, 각도)
+
+좌표 단위 mm. 각도는 좌표계와 무관.
+"""
+
+import itertools
+import math
+import time
+
+import numpy as np
+
+MARKER_R_MM = 5.0          # 마커 반지름 (지름 1cm 구)
+
+# 손가락 정의: 색, 마커 개수, 관절 이름(뿌리 → 손끝 순서. 마커 j 번째(뿌리=0)에서의 각도 이름)
+#   검지/중지 마커 4개 = MCP, PIP, DIP, 손끝 위  → 각도 MCP(손등 기준 필요), PIP, DIP
+#   엄지 마커 3개     = MCP, IP, 손끝 위        → 각도 MCP(손등 기준 필요), IP
+FINGERS = [
+    dict(key="thumb", color="pink", n=3, joints=["MCP", "IP"]),
+    dict(key="index", color="blue", n=4, joints=["MCP", "PIP", "DIP"]),
+    dict(key="middle", color="yellow", n=4, joints=["MCP", "PIP", "DIP"]),
+]
+
+NAN3 = np.full(3, np.nan)
+HINGE_FINGERS = ("index", "middle")
+GATE_ESCAPE = 4                          # 같은 측정이 이만큼 연속으로 '튄 값' 취급되면 진짜로 보고 받아들임
+RIGID_TOL = 8.0                          # 손바닥 위 점(손등 마커, 검지·중지 MCP)이 손 움직임과 따로 한 프레임에 움직일 수 있는 최대 거리(mm)
+JOINT_RANGE = (-50.0, 130.0)             # PIP/DIP/IP 로 가능한 범위 (deg). 밖이면 잘못 잡힌 것으로 보고 안 냄
+SIGN_VOTES = 10                          # 굽힘 방향 확정에 필요한 증거 수 (검지/중지 PIP 를 0.5초쯤 굽히면 충분)      # 굽힘 축(검지 MCP→중지 MCP) 둘레 부호 있는 각을 쓰는 손가락 (엄지는 축이 달라 크기만)
+
+
+# 3차원 벡터 전용 빠른 계산 (np.cross / np.linalg.norm / np.isfinite 는 작은 벡터에서 호출 비용이 수십 배)
+_isfin = math.isfinite
+
+
+def _cross(a, b):
+    return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
+
+
+cross3 = _cross
+
+
+def _norm(v, axis=None):
+    if axis is None and getattr(v, "ndim", 0) == 1:
+        return math.sqrt(float(np.dot(v, v)))
+    return np.linalg.norm(v, axis=axis)
+
+
+def unit(v):
+    n = float(_norm(v))
+    return v / n if n > 1e-9 else v
+
+
+def finite(*ps):
+    for p in ps:
+        if p is None:
+            return False
+        if getattr(p, "shape", None) == (3,):
+            if not (_isfin(p[0]) and _isfin(p[1]) and _isfin(p[2])):
+                return False
+        elif not np.isfinite(p).all():
+            return False
+    return True
+
+
+def angle_deg(v1, v2):
+    den = float(_norm(v1) * _norm(v2))
+    if den < 1e-9:
+        return float("nan")
+    c = float(np.dot(v1, v2)) / den
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+# --------------------------------------------------------------------------- 1) 합치기
+def triangulate(o1, d1, o2, d2):
+    """두 광선 (원점 o, 단위 방향 d) 이 가장 가까워지는 두 점의 중점, 그 두 점 사이 거리(mm).
+    거의 평행하거나 카메라 뒤쪽이면 (None, None)."""
+    w = o1 - o2
+    a, b, c = float(np.dot(d1, d1)), float(np.dot(d1, d2)), float(np.dot(d2, d2))
+    d_, e = float(np.dot(d1, w)), float(np.dot(d2, w))
+    den = a * c - b * b
+    if den < 1e-6:
+        return None, None
+    s = (b * e - c * d_) / den
+    t = (a * e - b * d_) / den
+    if s <= 0 or t <= 0:
+        return None, None
+    p1, p2 = o1 + s * d1, o2 + t * d2
+    return (p1 + p2) / 2, float(_norm(p1 - p2))
+
+
+def triangulate_n(rays):
+    """광선 여러 개 [(o, d)] 에 가장 가까운 점 (최소제곱). 2개면 triangulate 와 같은 점."""
+    A = np.zeros((3, 3))
+    b = np.zeros(3)
+    for o, d in rays:
+        M = np.eye(3) - np.outer(d, d)
+        A += M
+        b += M @ o
+    # 3x3 을 직접 풂 (크라메르). 스레드에서 LAPACK(np.linalg.solve) 을 부르지 않으려고.
+    c0, c1, c2 = A[:, 0], A[:, 1], A[:, 2]
+    det = float(np.dot(c0, _cross(c1, c2)))
+    if abs(det) < 1e-12:
+        return rays[0][0] + rays[0][1] * 0.0 + np.full(3, np.nan)
+    return np.array([np.dot(b, _cross(c1, c2)), np.dot(c0, _cross(b, c2)), np.dot(c0, _cross(c1, b))]) / det
+
+
+def ray_dist(p, o, d):
+    """점 p 와 광선 (o, d) 사이 거리."""
+    w = p - o
+    return float(_norm(w - np.dot(w, d) * d))
+
+
+# 카메라별 depth 보정: 구 중심 = depth 로 읽은 점 + 광선 방향 × SHIFT (mm).
+# 실측(2026-11-26 녹화, 삼각측량과 비교): D455 depth 는 구 중심보다 약 7mm 뒤 → 표면(+5)이 아니라 -2.
+# D435 depth 는 작은 구에서 뒤쪽 장갑/배경을 읽는 경우가 많아(10% 가 18cm 이상 틀림) 혼자서는 안 씀.
+DEPTH_SHIFT = {"ref": -1.5}
+# (실측 2026-11-27: D455 depth 는 구 중심보다 6.4mm 뒤 → 보정 후 중앙값 0.9mm / 99% 가 8mm 이내 → D455 혼자 본 점은 그대로 씀.
+#  D435 depth 는 중앙값 22mm 뒤 + 27% 는 배경(최대 수십 cm) → 보정해도 녹화 재계산 결과가 나빠져서, D435 혼자 본 점은
+#  처음 손가락을 잡을 때만 쓰고 그 뒤엔 광선(직전 위치 근처)으로만 씀.  D435IF 는 아직 측정 안 함)
+
+
+def fuse(obs, max_gap=5.0, zmax=900.0, depth_cams=("ref",), shift=None):
+    """obs: [dict(cam=카메라 이름, p=depth 로 구한 3D 또는 None, o=광선 원점, d=광선 단위 방향, weak=동그랗지 않음)]
+           (모두 같은 기준 좌표계, 한 손·한 색)
+    반환: (points, rays)
+      points = [dict(p=구 중심 3D, src="stereo" | <카메라 이름>)]
+      rays   = [dict(o, d, cam)]  짝이 안 됐고 depth 도 못 믿는 관측 (HandModel 이 직전 위치 근처면 광선 위로 이어 씀)
+    짝 짓기: 두 카메라 광선이 거의 만나는 것끼리 (간격 max_gap mm 이내, 실측 0.4mm 중앙값 / 95% 4mm).
+             depth 는 거의 안 봄 (작은 구의 depth 가 부정확해서). 간격이 작은 것부터 1:1."""
+    shift = DEPTH_SHIFT if shift is None else shift
+    cands = []
+    for i in range(len(obs)):
+        for j in range(i + 1, len(obs)):
+            if obs[i]["cam"] == obs[j]["cam"]:
+                continue
+            X, gap = triangulate(obs[i]["o"], obs[i]["d"], obs[j]["o"], obs[j]["d"])
+            if X is None or gap > max_gap or _norm(X) > zmax:
+                continue
+            dd = 0.0                                   # 믿을 만한 depth 와 크게 다르면 약간 벌점 (동률 깨기용)
+            for o in (obs[i], obs[j]):
+                if o.get("p") is not None and o["cam"] in depth_cams:
+                    dd += min(float(_norm(o["p"] + o["d"] * shift.get(o["cam"], MARKER_R_MM) - X)), 60.0)
+            cands.append((gap + 0.05 * dd, i, j, X))
+    cands.sort(key=lambda q: q[0])
+    used, out = set(), []
+    for _, i, j, X in cands:
+        if i in used or j in used:
+            continue
+        used |= {i, j}
+        group = [i, j]
+        # 카메라가 3대 이상이면: 다른 카메라의 같은 색 관측 중 이 점을 지나는 광선(max_gap 이내)을 더해서 다시 계산
+        cams_in = {obs[i]["cam"], obs[j]["cam"]}
+        for q in sorted(range(len(obs)), key=lambda q: ray_dist(X, obs[q]["o"], obs[q]["d"])):
+            if q in used or obs[q]["cam"] in cams_in:
+                continue
+            if ray_dist(X, obs[q]["o"], obs[q]["d"]) <= max_gap:
+                group.append(q)
+                used.add(q)
+                cams_in.add(obs[q]["cam"])
+        if len(group) > 2:
+            X = triangulate_n([(obs[q]["o"], obs[q]["d"]) for q in group])
+        out.append(dict(p=X, src="stereo", nview=len(group)))
+    rays = []
+    for i, ob in enumerate(obs):
+        if i in used:
+            continue
+        if ob.get("p") is not None and not ob.get("weak"):
+            # depth 를 믿는 카메라(D455)면 보통 후보, 아니면 '약한' 후보 (다른 점으로 손가락이 안 채워질 때만 쓰임)
+            out.append(dict(p=ob["p"] + ob["d"] * shift.get(ob["cam"], MARKER_R_MM), src=ob["cam"],
+                            weak=ob["cam"] not in depth_cams))
+        rays.append(dict(o=ob["o"], d=ob["d"], cam=ob["cam"],
+                         p=None if ob.get("p") is None else ob["p"] + ob["d"] * shift.get(ob["cam"], MARKER_R_MM)))
+    return out, rays
+
+
+def dedupe(obs, tol=8.0):
+    """거의 같은 자리(tol mm 이내) 점은 하나로 (짝이 안 된 두 카메라의 같은 마커). 마커끼리는 1cm 이상 떨어져 있음."""
+    out = []
+    for o in sorted(obs, key=lambda q: q["src"] != "stereo"):          # 삼각측량 점 우선
+        if all(_norm(o["p"] - q["p"]) > tol for q in out):
+            out.append(o)
+    return out
+
+
+# --------------------------------------------------------------------------- 2) 순서 정하기
+def _chain_len(Q):
+    return float(_norm(np.diff(Q, axis=0), axis=1).sum())
+
+
+def order_chain(P, n, prev=None, ref=None, w_prev=0.5, gate=35.0, pen=None, seglen=None, kmax=None):
+    """P: 이번 프레임 점들 (k,3).  반환 idx (n,) — 손끝→뿌리 순서로 각 칸에 들어갈 P 의 번호, 없으면 -1.
+    prev: 직전 프레임 (n,3) 손끝→뿌리 (nan 칸 가능).  ref: 손 중심/손등 (처음 방향 정할 때: 먼 끝이 손끝).
+    pen: 점마다 벌점(mm). 후보가 n 개보다 많을 때 덜 믿을 점(한 카메라만 본 점)을 덜 고르게.
+    seglen: 이 손가락의 마디 길이 (n-1,) 손끝→뿌리 순서. 굽혀도 안 변하므로 '어느 마커가 어느 관절인지' 의 가장 강한 단서
+            (주먹 쥐면 손끝이 MCP 근처로 와서 '가장 짧게 잇기' 만으로는 순서가 틀릴 수 있음).
+    비용 = 잇는 길이 + 마디가 학습값보다 짧아진 만큼×3 (35% 넘게 길어진 만큼×1) + 직전 위치와 거리×w_prev(점당 최대 40mm) + 벌점
+    kmax: 후보가 이보다 많으면 (믿을 만하고 직전/손 중심에 가까운 것부터) 이만큼만 봄. 기본 n+2 (경우의 수 폭발 방지)."""
+    P = np.asarray(P, float).reshape(-1, 3)
+    k = len(P)
+    idx = np.full(n, -1)
+    okp = None if prev is None else np.isfinite(prev).all(1)
+    has_prev = okp is not None and okp.sum() >= 2
+    if k == 0:
+        return idx
+    pen = [0.0] * k if pen is None else list(pen)
+    # ---- 후보 줄이기
+    kmax = n + 2 if kmax is None else kmax
+    if k > kmax:
+        if has_prev:
+            near = np.min(_norm(P[:, None, :] - prev[okp][None, :, :], axis=2), axis=1)
+        elif ref is not None and finite(ref):
+            near = _norm(P - ref, axis=1) * 0.2
+        else:
+            near = np.zeros(k)
+        keep = np.argsort(np.asarray(pen) + near, kind="stable")[:kmax]
+        sub_idx = order_chain(P[keep], n, prev, ref, w_prev, gate, [pen[i] for i in keep], seglen, kmax)
+        return np.array([keep[i] if i >= 0 else -1 for i in sub_idx])
+    # 거리 표 (파이썬 float 로 미리 계산 → 경우의 수 루프가 빠름)
+    D = _norm(P[:, None, :] - P[None, :, :], axis=2).tolist()
+    if has_prev:
+        DP = np.minimum(_norm(P[:, None, :] - np.nan_to_num(prev)[None, :, :], axis=2), 40.0).tolist()
+        okl = [bool(x) for x in okp]
+    if k >= n:
+        sl = None if seglen is None else [float(x) for x in seglen]
+        wl = 0.3 if sl is not None else 1.0
+        best_c, best_p = None, None
+        for sub in itertools.combinations(range(k), n):
+            for perm in itertools.permutations(sub):
+                c = 0.0
+                for j in range(n - 1):
+                    L = D[perm[j]][perm[j + 1]]
+                    c += wl * L
+                    if sl is not None:                    # 굽히면 마커 사이가 늘어남(장갑·피부) → 짧아지는 쪽만 크게 벌점
+                        c += 3.0 * max(0.0, sl[j] - L) + 1.0 * max(0.0, L - sl[j] * 1.35)
+                for j in range(n):
+                    c += pen[perm[j]]
+                    if has_prev and okl[j]:
+                        c += w_prev * DP[perm[j]][j]
+                if best_c is None or c < best_c:
+                    best_c, best_p = c, list(perm)
+        perm = best_p
+        if not has_prev and seglen is None and ref is not None and finite(ref):
+            if _norm(P[perm[0]] - ref) < _norm(P[perm[-1]] - ref):
+                perm = perm[::-1]                                 # 손끝 = 손 중심에서 먼 끝
+        return np.array(perm)
+    # 일부만 보임: 직전 위치에 가까운 칸으로만 배정 (직전 정보 없으면 번호를 알 수 없음)
+    if not has_prev:
+        return idx
+    labels = [j for j in range(n) if okp[j]]
+    best = None
+    for kk in range(min(k, len(labels)), 0, -1):                  # 최대한 많이 배정
+        for pts in itertools.combinations(range(k), kk):
+            for lab in itertools.permutations(labels, kk):
+                d = [DP[pts[i]][lab[i]] for i in range(kk)]
+                if max(d) > gate:
+                    continue
+                c = sum(d) + sum(pen[i] for i in pts)
+                if best is None or c < best[0]:
+                    best = (c, pts, lab)
+        if best is not None:
+            break
+    if best is not None:
+        for i, j in zip(best[1], best[2]):
+            idx[j] = i
+    return idx
+
+
+# --------------------------------------------------------------------------- 3) 각도
+def signed_angle(u, v, axis):
+    """u → v 회전각 (axis 둘레, 부호 있음, deg). 두 벡터를 axis 에 수직인 평면에 투영해서 잼 (옆으로 벌어지는 성분 제외)."""
+    a = unit(np.asarray(axis, float))
+    u2, v2 = u - a * np.dot(u, a), v - a * np.dot(v, a)
+    if _norm(u2) < 1e-6 or _norm(v2) < 1e-6:
+        return float("nan")
+    return math.degrees(math.atan2(float(np.dot(a, _cross(u2, v2))), float(np.dot(u2, v2))))
+
+
+def finger_angles(chain_tb, ref=None, axis=None):
+    """chain_tb (n,3) 손끝→뿌리.  반환 [뿌리 마커 각도, ...] 길이 n-1 (뿌리부터). 못 구하면 nan.
+    마커 j(뿌리=0) 에서의 굽힘 = (그 앞 점 → 마커 j) 방향과 (마커 j → 다음 마커) 방향 사이 각. 0° = 일직선.
+    뿌리 마커의 '앞 점' = 손등 기준(ref). 없으면 nan.
+    axis 가 있으면 그 축(손가락 관절의 굽힘 축, 예: 검지 MCP → 중지 MCP) 둘레의 부호 있는 각:
+      굽힘 = +, 과신전 = -. 손등 마커가 관절보다 높이 있어도(장치 위) 굽힐수록 단조롭게 커짐."""
+    C = np.asarray(chain_tb, float)[::-1]
+    out = []
+    for j in range(len(C) - 1):
+        a = ref if j == 0 else C[j - 1]
+        if not finite(a, C[j], C[j + 1]):
+            out.append(float("nan"))
+            continue
+        if axis is not None:
+            out.append(signed_angle(C[j] - a, C[j + 1] - C[j], axis))
+        else:
+            out.append(angle_deg(C[j] - a, C[j + 1] - C[j]))
+    return out
+
+
+def side_profile(chain_tb, ref, angles, scale=1.0):
+    """손가락을 옆에서 본 그림용 2D 꺾은선 [(x, y)]: 뿌리에서 오른쪽(+x)으로 출발, 관절마다 굽힘각만큼 아래(+y)로 꺾음.
+    실제 마디 길이(mm)·실제 각도 그대로 → '내 손가락이 지금 이만큼 굽었다' 를 평면에 펼쳐 보여줌.
+    ref 가 있으면 손등 → MCP 마디부터 그림. 각도 nan 은 0 으로 그림."""
+    C = list(np.asarray(chain_tb, float)[::-1])
+    pts3 = ([ref] if ref is not None and finite(ref) else []) + C
+    first = 0 if len(pts3) == len(C) + 1 else 1            # 꺾는 각도 목록에서 시작 위치
+    if len(pts3) < 2 or not all(finite(p) for p in pts3):
+        return None
+    xy, heading = [(0.0, 0.0)], 0.0
+    for s in range(len(pts3) - 1):
+        if s > 0:
+            a = angles[first + s - 1] if first + s - 1 < len(angles) else 0.0
+            heading += math.radians(a if np.isfinite(a) else 0.0)
+        L = float(_norm(pts3[s + 1] - pts3[s])) * scale
+        x, y = xy[-1]
+        xy.append((x + L * math.cos(heading), y + L * math.sin(heading)))
+    return xy
+
+
+# --------------------------------------------------------------------------- 4) 손 하나
+class HandModel:
+    """마커 번호 유지 + 떨림 줄이기 + 잠깐 가려짐 유지 + 관절 각도.
+    smooth: 최소 반영 비율 (1=그대로, 작을수록 부드럽지만 늦음). 빨리 움직이면 자동으로 덜 거름."""
+
+    def __init__(self, name, fingers=FINGERS, smooth=0.4, hold=8, seg=(8.0, 75.0), back_max=150.0, hold_angle=3):
+        """seg: 이웃 마커 사이 거리 허용 범위 (mm). 벗어나면 손가락이 아님 (배경 오검출 등) → 그 프레임 버림.
+        back_max: 손등 기준 ~ 뿌리 마커 최대 거리."""
+        self.name, self.fingers, self.smooth, self.hold = name, fingers, smooth, hold
+        self.max_rate, self.max_speed, self.tau = 400.0, 600.0, 0.05   # 출력: 각도 deg/s, 점 mm/s, 평활 시정수 s
+        self.seg, self.back_max, self.hold_angle = seg, back_max, hold_angle
+        self.reset()
+
+    def reset(self):
+        self.pts = {f["key"]: np.full((f["n"], 3), np.nan) for f in self.fingers}
+        self.src = {f["key"]: ["-"] * f["n"] for f in self.fingers}
+        self.miss = {f["key"]: np.zeros(f["n"], int) for f in self.fingers}
+        self.angles = {f["key"]: [float("nan")] * (f["n"] - 1) for f in self.fingers}
+        self.seglen = {f["key"]: None for f in self.fingers}      # 학습한 마디 길이 (손끝→뿌리)
+        self.seg_n = {f["key"]: 0 for f in self.fingers}
+        self.flip = {f["key"]: 0 for f in self.fingers}
+        self.axis, self.axis_raw, self.axis_vote = None, None, 0.0   # 검지·중지 굽힘 축 (검지 MCP → 중지 MCP), 부호 투표
+        self.sign_bad, self.sign_flipped = 0, 0
+        self.palm, self.palm_n, self.palm_buf = {}, 0, []
+        self.ref_rel = None                            # 손등 마커 - 중지 MCP (손바닥은 단단 → 천천히만 바뀜)
+        self.hand_d = np.zeros(3)                      # 이번 프레임 손 이동량
+        self.ref_rej = 0                               # 손등 마커 측정이 연속으로 거부된 횟수
+        self.mcp_rej = {f["key"]: 0 for f in self.fingers}                 # 손바닥(단단한 부분) 거리: 손등 마커 ~ 각 손가락 MCP (mm)
+        self.ref, self.ref_miss = None, 0
+        self.center = None
+        self.est = {f["key"]: [False] * (f["n"] - 1) for f in self.fingers}   # 관절별 '추정값' (마커가 한동안 안 보임)
+        # 출력 평활 상태
+        self.t_last, self._mode = None, None
+        self.angles_raw = {f["key"]: [float("nan")] * (f["n"] - 1) for f in self.fingers}
+        self.a_hist = {f["key"]: [[] for _ in range(f["n"] - 1)] for f in self.fingers}
+        self.a_out = {f["key"]: [float("nan")] * (f["n"] - 1) for f in self.fingers}
+        self.vis = {f["key"]: np.full((f["n"], 3), np.nan) for f in self.fingers}     # 화면용 (연속적으로 움직이는) 점
+        self.vis_ref = None
+
+    def _filt(self, old, new):
+        if old is None or not finite(old):
+            return new.copy()
+        a = min(1.0, self.smooth + float(_norm(new - old)) / 40.0)
+        return old + a * (new - old)
+
+    def _ref_ok(self, r):
+        """손등 기준 후보가 그럴듯한가: 손 중심에서 back_max 이내, 손가락 뿌리 마커들과 15mm~back_max"""
+        if self.center is not None and _norm(r - self.center) > self.back_max:
+            return False
+        bases = [self.pts[f["key"]][-1] for f in self.fingers if finite(self.pts[f["key"]][-1])]
+        if bases:
+            d = min(float(_norm(r - b)) for b in bases)
+            if not (15.0 <= d <= self.back_max):
+                return False
+        return True
+
+    def _plausible(self, pts):
+        """손끝→뿌리 순서 점들 (없으면 None): 이웃 마커 거리가 손가락 마디 길이로 말이 되나"""
+        for a, b in zip(pts[:-1], pts[1:]):
+            if a is not None and b is not None:
+                L = float(_norm(a - b))
+                if not (self.seg[0] <= L <= self.seg[1]):
+                    return False
+        return True
+
+    @property
+    def sign_ready(self):
+        """검지·중지 굽힘 방향(부호)이 확정됐나 (처음에 검지/중지를 한 번 굽혔다 펴면 정해짐)"""
+        return self.axis is not None and abs(self.axis_vote) >= SIGN_VOTES
+
+    def _update_axis(self):
+        """검지·중지 굽힘 축 = 검지 MCP → 중지 MCP 방향 (천천히 갱신).
+        부호(손 좌우에 따라 반대)는 'PIP 를 확실히 굽혔을 때 + 가 나오게' 투표로 정함."""
+        I, M = self.pts.get("index"), self.pts.get("middle")
+        if I is None or M is None or not (finite(I[-1]) and finite(M[-1])):
+            return
+        stereo_both = self.src["index"][-1] == "stereo" and self.src["middle"][-1] == "stereo"
+        v = M[-1] - I[-1]
+        if _norm(v) >= 8.0 and (stereo_both or self.axis_raw is None):
+            # 관절 축은 손 전체가 돌 때만 천천히 바뀜 → 두 MCP 가 다 삼각측량일 때만, 강하게 평활 (MCP 간격 19mm 라 잡음에 민감)
+            v = unit(v)
+            self.axis_raw = v if self.axis_raw is None else unit(0.95 * self.axis_raw + 0.05 * v)
+        if self.axis_raw is None:
+            return
+        for k in HINGE_FINGERS:
+            C = self.pts[k][::-1]                               # MCP, PIP, DIP, TIP
+            sl = self.seglen[k]
+            # 방향(손끝/뿌리)이 확인된 손가락만 증거로 씀: 마디 길이 학습됨 + 뿌리 마디가 손끝 마디보다 긺
+            trusted = sl is not None and self.seg_n[k] >= 10 and sl[-1] > sl[0] + 5.0 and self.miss[k][:3].max() == 0
+            if not trusted or not finite(C[0], C[1], C[2]):
+                continue
+            pip_un = angle_deg(C[1] - C[0], C[2] - C[1])
+            if abs(self.axis_vote) < SIGN_VOTES:                # 부호가 아직 안 정해짐 → 증거 모으기
+                # PIP 를 확실히 굽혔을 때 PIP 각이 + 가 나와야 함 (PIP 는 거의 젖혀지지 않음 → 해부학적으로 확실)
+                # (손등 마커 위치로 정하는 방법은 마커 위치·손 자세에 따라 틀려서 안 씀: 2026-11-27 녹화에서 반대로 나옴)
+                if pip_un > 25:
+                    sg = signed_angle(C[1] - C[0], C[2] - C[1], self.axis_raw)
+                    self.axis_vote += 1 if sg > 0 else -1
+            # (정해진 뒤 자동으로 뒤집는 기능은 마커가 잘못 잡힌 순간에 오작동해서 뺌. 부호는 처음 PIP 굽힘으로만 정함)
+        self.axis = self.axis_raw * (1.0 if self.axis_vote >= 0 else -1.0)
+
+    def _extend_chain(self, k, obs, idx):
+        """빈 칸 j 옆(j±1)에 배정된 점이 있으면, 안 쓴 점 중 그 점에서 마디 길이(학습값, 없으면 12~65mm)만큼 떨어지고
+        사슬을 되돌아가지 않는(반대쪽 이웃과 멀어지는) 점을 그 칸에 넣음. 바뀔 게 없을 때까지 반복."""
+        n = len(idx)
+        sl = self.seglen[k] if self.seg_n[k] >= 10 else None
+        changed = True
+        while changed:
+            changed = False
+            used = {int(i) for i in idx if i >= 0}
+            free = [i for i in range(len(obs)) if i not in used and not obs[i].get("weak")]
+            if not free:
+                return
+            for j in range(n):
+                if idx[j] >= 0:
+                    continue
+                best = None
+                for nb, si, far in ((j + 1, j, j + 2), (j - 1, j - 1, j - 2)):   # 이웃 칸, 마디 번호, 이웃의 반대쪽 칸
+                    if not (0 <= nb < n) or idx[nb] < 0:
+                        continue
+                    A = obs[idx[nb]]["p"]
+                    lo, hi = (sl[si] - 6.0, sl[si] * 1.4 + 4.0) if sl is not None else (12.0, 65.0)
+                    for q in free:
+                        L = float(_norm(obs[q]["p"] - A))
+                        if not (lo <= L <= hi):
+                            continue
+                        if j == n - 1 and self._palm_bad(k, obs[q]["p"]):
+                            continue
+                        if 0 <= far < n and idx[far] >= 0:      # 되돌아가지 않기: 반대쪽 이웃보다 A 에서 멀리 있어야
+                            if _norm(obs[q]["p"] - obs[idx[far]]["p"]) <= L:
+                                continue
+                        err = abs(L - sl[si]) if sl is not None else 0.0
+                        if best is None or err < best[0]:
+                            best = (err, q)
+                if best is not None:
+                    idx[j] = best[1]
+                    free.remove(best[1])
+                    changed = True
+
+    def _learn_palm(self):
+        """손바닥 치수 학습: 손등 마커 ~ 검지 MCP, ~ 중지 MCP, 검지 MCP ~ 중지 MCP (실측: 프레임 사이 ±1mm 로 일정).
+        잘못 배우면 진짜 MCP 를 계속 거부하게 되므로 (2026-11-27 녹화: 처음 0.4초에 틀리게 배워서 검지 MCP 65% 거부)
+          - 손등 마커와 검지·중지 마커 4개가 전부 이번 프레임에 삼각측량으로 보이고
+          - 두 손가락 모두 방향이 확인된 (마디 길이 학습됨 + 뿌리 마디가 가장 긺) 프레임만 모아서
+          - 최근 90개의 중앙값을 씀 (초기 실수는 밀려나서 사라짐)"""
+        if self.ref is None or self.ref_miss > 0:
+            return
+        ks = [f["key"] for f in self.fingers if f["key"] in HINGE_FINGERS]
+        if len(ks) != 2:
+            return
+        for k in ks:
+            sl = self.seglen[k]
+            if sl is None or self.seg_n[k] < 10 or not (sl[-1] > sl[0] + 5.0):
+                return
+            if not all(s_ == "stereo" for s_ in self.src[k]) or self.miss[k].max() > 0:
+                return
+        d = {k: float(_norm(self.pts[k][-1] - self.ref)) for k in ks}
+        d["im"] = float(_norm(self.pts[ks[0]][-1] - self.pts[ks[1]][-1]))
+        self.palm_buf.append(d)
+        if len(self.palm_buf) > 90:
+            self.palm_buf.pop(0)
+        self.palm_n = len(self.palm_buf)
+        self.palm = {k: float(np.median([b[k] for b in self.palm_buf])) for k in d}
+
+    def _hand_motion(self, fused, ref_pt):
+        """이번 프레임 손 이동량 (mm 벡터): 직전 중지 MCP 근처(25mm)의 삼각측량 노랑 점 → 없으면 손등 마커 → 없으면 0"""
+        M = self.pts["middle"][-1] if "middle" in self.pts else None
+        if M is not None and finite(M) and self.miss["middle"][-1] <= self.hold:
+            cands = [np.asarray(o["p"], float) for o in fused.get("yellow", []) if o["src"] == "stereo"]
+            if cands:
+                d = min(cands, key=lambda q: float(_norm(q - M))) - M
+                if _norm(d) <= 25.0:
+                    return d
+        if self.ref is not None and ref_pt is not None and finite(ref_pt):
+            d = np.asarray(ref_pt, float) - self.ref
+            if _norm(d) <= 25.0:
+                return d
+        return np.zeros(3)
+
+    def _mcp_jump(self, k, X):
+        """MCP 후보 X 가 '직전 MCP + 손 움직임' 에서 RIGID_TOL 넘게 떨어졌나 (직전 위치가 최근 것일 때만 검사)"""
+        last = self.pts[k][-1]
+        if X is None or not finite(last) or self.miss[k][-1] > self.hold:
+            self.mcp_rej[k] = 0
+            return False
+        if float(_norm(X - (last + self.hand_d))) <= RIGID_TOL:
+            self.mcp_rej[k] = 0
+            return False
+        self.mcp_rej[k] += 1                                   # 계속 다르면 (GATE_ESCAPE 번) 내 위치가 틀린 것 → 받아들임
+        if self.mcp_rej[k] >= GATE_ESCAPE:
+            self.mcp_rej[k] = 0
+            return False
+        return True
+
+    def _stabilize_ref(self, ref_pt):
+        """손등 마커 3D 는 프레임마다 몇 mm 씩 튐 (손목 밴드 위, 보는 방향마다 중심이 다름) → MCP 각도가 같이 튐.
+        손등 마커와 중지 MCP(거의 항상 삼각측량) 는 같은 손바닥 위라 둘의 상대 위치는 손을 돌릴 때만 천천히 바뀜:
+        상대 위치를 강하게 평활하고, 한 프레임에 8mm 넘게 튀면 무시."""
+        M = self.pts["middle"][-1] if "middle" in self.pts else None
+        if M is None or not finite(M) or self.src["middle"][-1] != "stereo":
+            return
+        if ref_pt is not None and finite(ref_pt):
+            rel = np.asarray(ref_pt, float) - M
+            if self.ref_rel is None:
+                self.ref_rel = rel
+            elif _norm(rel - self.ref_rel) <= 8.0:
+                self.ref_rel = 0.85 * self.ref_rel + 0.15 * rel
+        if self.ref_rel is not None and self.ref is not None:
+            self.ref = M + self.ref_rel
+
+    def _palm_ready(self, k):
+        return self.ref is not None and self.palm_n >= 15 and k in HINGE_FINGERS and k in self.palm
+
+    def _palm_ray(self, k, rays, tol=8.0, jump=15.0):
+        """한 카메라만 본 MCP: 손바닥은 단단하므로 MCP 는 (손등 마커에서 palm[k] 떨어진 구) ∩ (그 카메라 광선) 위에 있음.
+        두 교점 중 다른 손가락 MCP 와의 거리(palm['im'])가 맞는 것. depth 없이 한 카메라로 정확한 3D. 반환 (X, 광선 번호) 또는 None"""
+        if not self._palm_ready(k) or "im" not in self.palm or not rays:
+            return None
+        other = [q for q in HINGE_FINGERS if q != k]
+        O = self.pts[other[0]][-1] if other else None
+        if O is None or not finite(O) or self.miss[other[0]][-1] > 2:
+            return None
+        best = None
+        for qi, r_ in enumerate(rays):
+            w = r_["o"] - self.ref
+            b = float(np.dot(r_["d"], w))
+            c = float(np.dot(w, w)) - self.palm[k] ** 2
+            disc = b * b - c
+            if disc < -(tol * self.palm[k]):                   # 광선이 구에서 많이 벗어남
+                continue
+            ts = [-b] if disc <= 0 else [-b - disc ** 0.5, -b + disc ** 0.5]
+            for t in ts:
+                if t <= 0:
+                    continue
+                X = r_["o"] + t * r_["d"]
+                e = abs(float(_norm(X - O)) - self.palm["im"]) + abs(float(_norm(X - self.ref)) - self.palm[k])
+                if e > tol:
+                    continue
+                last = self.pts[k][-1]
+                if finite(last) and self.miss[k][-1] <= 3:      # 직전 위치와 이어지는 쪽 (두 교점 사이 왔다갔다 방지)
+                    mv = float(_norm(X - last))
+                    if mv > jump:
+                        continue
+                    e += 0.3 * mv
+                if best is None or e < best[0]:
+                    best = (e, X, qi)
+        if best is None:
+            return None
+        return best[1], best[2]
+
+    def _palm_bad(self, k, p, tol=10.0):
+        """MCP 후보 p 가 손등 마커에서 학습한 거리(±tol mm)에 없으면 True (학습 전이거나 손등 마커 없으면 False)"""
+        if p is None or not self._palm_ready(k):
+            return False                                        # 엄지 뿌리(CMC)는 움직이는 관절이라 손바닥 거리 검사 안 함
+        return abs(float(_norm(p - self.ref)) - self.palm[k]) > tol
+
+    def _chain_from_rays(self, k, free, idx, stretch=1.08):
+        """한 카메라만 본 마커를 손가락 모양으로 복원 (depth 없이).
+        이웃 관절(뿌리 쪽) 위치 A 를 알고 마디 길이 L 을 알면, 그 마커는 '그 카메라 광선' 위에서 A 로부터 L 떨어진 점.
+        뿌리(MCP) 쪽에서 손끝 쪽으로 차례로 채움. 교점이 둘이면: 관절각이 사람 손으로 가능한 쪽 + 직전 자세와 이어지는 쪽.
+        (굽히면 마커 사이가 조금 늘어나서 L 에 stretch 를 곱함.)  채운 점의 출처 = "1cam"."""
+        sl = self.seglen[k]
+        n = len(idx)
+        if sl is None or self.seg_n[k] < 10 or not free:
+            return
+        for j in range(n - 2, -1, -1):                          # PIP → ... → 손끝
+            if idx[j] != -1 or not free:
+                continue
+            A = self.pts[k][j + 1]
+            known = idx[j + 1] != -1 or (finite(A) and self.miss[k][j + 1] <= self.hold)
+            if not known or not finite(A):
+                continue
+            r = float(sl[j]) * stretch
+            cur = self.pts[k][j]
+            B = self.pts[k][j + 2] if j + 2 < n else None       # A 의 뿌리 쪽 이웃 (관절각 확인용)
+            best = None
+            for qi, ry in enumerate(free):
+                w = ry["o"] - A
+                b = float(np.dot(ry["d"], w))
+                c = float(np.dot(w, w)) - r * r
+                dray = max(float(np.dot(w, w)) - b * b, 0.0) ** 0.5       # 광선과 A 사이 거리
+                if dray > r * 1.15 or dray < 0.25 * r:          # 너무 멀거나, A 자신을 보는 광선(거의 0)
+                    continue
+                disc = b * b - c
+                ts = [-b] if disc <= 0 else [-b - disc ** 0.5, -b + disc ** 0.5]
+                for t in ts:
+                    if t <= 0:
+                        continue
+                    X = ry["o"] + t * ry["d"]
+                    score = 0.0
+                    if B is not None and finite(B) and k in HINGE_FINGERS and self.sign_ready:
+                        ang = signed_angle(A - B, X - A, self.axis)      # 관절 A 의 굽힘각
+                        if not (-25.0 <= ang <= 125.0):
+                            continue
+                    if finite(cur):
+                        score += 0.3 * float(_norm(X - cur))
+                    score += dray * 0.1
+                    if best is None or score < best[0]:
+                        best = (score, X, qi)
+            if best is None:
+                continue
+            free.pop(best[2])
+            self.pts[k][j] = self._filt(self.pts[k][j], best[1]) if self.miss[k][j] <= self.hold else best[1]
+            self.src[k][j], self.miss[k][j] = "1cam", 0
+            idx[j] = -2
+
+    def _seg_bad(self, k, j, pts, short=6.0, long_frac=0.4):
+        """점 j 와 이웃 점 사이 거리가 학습한 마디 길이(편 손)보다 short(mm) 넘게 짧거나 long_frac 넘게 긴 이웃 수.
+        실측: 굽히면 마커 사이가 15~30% 늘어남 (장갑이 관절 위에서 늘어남) → 늘어나는 쪽은 넉넉히 허용."""
+        sl = self.seglen[k]
+        if sl is None or self.seg_n[k] < 10 or pts[j] is None:
+            return 0
+        bad = 0
+        for a, si in ((j - 1, j - 1), (j + 1, j)):            # (이웃 번호, 마디 번호): 마디 i = 점 i ~ 점 i+1
+            if 0 <= a < len(pts) and pts[a] is not None and finite(pts[a]):
+                L = float(_norm(pts[j] - pts[a]))
+                if L < sl[si] - short or L > sl[si] * (1 + long_frac) + 4.0:
+                    bad += 1
+        return bad
+
+    def _learn_seg(self, k, obs, idx):
+        """마커가 다 보이고 (삼각측량 점이 대부분) 직전과 잘 이어진 프레임에서 마디 길이를 천천히 학습"""
+        if (idx < 0).any():
+            return
+        Q = np.array([obs[i]["p"] for i in idx])
+        if sum(obs[i]["src"] == "stereo" for i in idx) < len(idx) - 1:
+            return
+        L = _norm(np.diff(Q, axis=0), axis=1)
+        if self.seg_n[k] >= 10 and len(Q) >= 3 and                 max(angle_deg(Q[i + 1] - Q[i + 2], Q[i] - Q[i + 1]) for i in range(len(Q) - 2)) > 40:
+            return                                            # (처음 10번 이후) 많이 굽힌 상태 (마디가 늘어나 있음) → 학습 안 함.
+            #                                                   처음엔 굽힌 채로도 학습 (손을 다 못 펴는 환자도 시작 가능)
+        if self.seglen[k] is None:
+            self.seglen[k], self.seg_n[k] = L, 1
+            return
+        if np.abs(L - self.seglen[k]).max() > 12.0:      # 크게 다르면 학습 안 함 (잘못 묶인 프레임일 수 있음)
+            if self.seg_n[k] < 10:                          # 아직 초기 → 처음부터 다시
+                self.seglen[k], self.seg_n[k] = L, 1
+            return
+        a = max(0.05, 1.0 / (self.seg_n[k] + 1))
+        self.seglen[k] = (1 - a) * self.seglen[k] + a * L
+        self.seg_n[k] += 1
+
+    def _check_direction(self, k, margin=20.0, frames=10):
+        sl = self.seglen[k]
+        long_finger = sl is not None and len(sl) >= 3 and self.seg_n[k] >= 10
+        if not long_finger:
+            # 마디 길이를 아직 모를 때(또는 엄지)만 손등 마커로 방향 확인. 최근에 실제로 본 마커로만 (추정 위치로 판단하면 오작동:
+            # 2026-11-27 녹화에서 추정 중이던 MCP 때문에 멀쩡한 검지가 뒤집힘)
+            self._check_direction_ref(k, margin, frames)
+        # 검지/중지: 뿌리 마디(MCP-PIP, 약 4.5~5.5cm)가 가장 긺 → 학습한 마디 길이가 '손끝 쪽이 더 길면' 뒤집힌 것 (해부학 규칙, 가장 확실)
+        if long_finger and sl[0] > sl[-1] + 10.0:
+            self.pts[k] = self.pts[k][::-1].copy()
+            self.src[k] = self.src[k][::-1]
+            self.miss[k] = self.miss[k][::-1].copy()
+            self.seglen[k] = sl[::-1].copy()
+            return
+        # 엄지 (마커 3개, 마디 길이 차이가 작음): 처음 약 2초 동안만, 엄지 뿌리 = 검지·중지 뿌리에 더 가까운 끝.
+        # (주먹 쥐면 엄지 끝이 검지 근처로 올 수 있어서, 처음 방향을 정할 때만 씀. 그 뒤는 연속성 + 마디 길이로 유지)
+        if self.ref is None and k == "thumb" and self.seg_n[k] < 60:
+            P = self.pts[k]
+            B = [self.pts[q][-1] for q in ("index", "middle") if q in self.pts and finite(self.pts[q][-1])]
+            if B and finite(P[0]) and finite(P[-1]):
+                base = np.mean(B, axis=0)
+                if _norm(P[0] - base) + 15.0 < _norm(P[-1] - base):
+                    self.flip[k] += 1
+                else:
+                    self.flip[k] = 0
+                if self.flip[k] >= 15:
+                    self.pts[k] = P[::-1].copy()
+                    self.src[k] = self.src[k][::-1]
+                    self.miss[k] = self.miss[k][::-1].copy()
+                    if self.seglen[k] is not None:
+                        self.seglen[k] = self.seglen[k][::-1].copy()
+                    self.flip[k] = 0
+
+    def _check_direction_ref(self, k, margin=20.0, frames=10):
+        """손등 기준이 있는데 '손끝' 이 '뿌리' 보다 손등에 확실히(margin mm) 가까운 상태가 계속되면 순서가 뒤집힌 것 → 바로잡음.
+        (처음에 손등 기준 없이 방향을 추측한 경우 등)"""
+        P = self.pts[k]
+        if self.ref is None or not (finite(P[0]) and finite(P[-1])):
+            return
+        if self.miss[k][0] > 0 or self.miss[k][-1] > 0 or self.ref_miss > 0:     # 이번 프레임에 실제로 본 것만
+            self.flip[k] = 0
+            return
+        if _norm(P[0] - self.ref) + margin < _norm(P[-1] - self.ref):
+            self.flip[k] += 1
+        else:
+            self.flip[k] = 0
+        if self.flip[k] >= frames:
+            self.pts[k] = P[::-1].copy()
+            self.src[k] = self.src[k][::-1]
+            self.miss[k] = self.miss[k][::-1].copy()
+            if self.seglen[k] is not None:
+                self.seglen[k] = self.seglen[k][::-1].copy()
+            self.flip[k] = 0
+
+    def update(self, fused, ref_pt=None, rays=None, t=None):
+        """fused: {색: [dict(p, src)]} (이 손).  ref_pt: 손등 기준 3D 또는 None.
+        rays: {색: [dict(o, d)]} 한 카메라만 본 마커의 광선 (안 보인 칸을 직전 위치 근처 광선 위로 채움)."""
+        rays = rays or {}
+        t = time.time() if t is None else float(t)
+        allp = [o["p"] for v in fused.values() for o in v]
+        if allp:
+            self.center = np.median(allp, axis=0)
+        # 이번 프레임 손 전체 움직임 (손바닥 위 점들이 1/30초 동안 같이 움직이는 양): 가장 믿을 만한 중지 MCP 로 추정
+        self.hand_d = self._hand_motion(fused, ref_pt)
+        # 손등 기준: 손 근처 + '직전 위치 + 손 움직임' 에서 8mm 이내일 때만 받음 (빨강 마커 중심이 보는 방향마다 몇 mm 씩 튐)
+        if ref_pt is not None and finite(ref_pt) and self._ref_ok(np.asarray(ref_pt, float)):
+            r = np.asarray(ref_pt, float)
+            if self.ref is None or self.ref_miss > self.hold:
+                self.ref, self.ref_rej = r, 0
+            else:
+                pred = self.ref + self.hand_d
+                if _norm(r - pred) <= RIGID_TOL:
+                    self.ref, self.ref_rej = pred + 0.3 * (r - pred), 0
+                else:
+                    # 한두 프레임 튄 것은 무시. 하지만 계속(GATE_ESCAPE 프레임) 다르면 내가 틀린 것 → 측정값으로 다시 맞춤
+                    self.ref_rej += 1
+                    self.ref = pred
+                    if self.ref_rej >= GATE_ESCAPE:
+                        self.ref, self.ref_rej = r, 0
+            self.ref_miss = 0
+        elif self.ref is not None:
+            self.ref_miss += 1                                # 안 보여도 지우지 않음 (아래에서 손과 같이 움직임)
+        orient = self.ref if self.ref is not None else self.center
+        deltas, seen_any = [], {}                             # 이번 프레임에 보인 마커들의 이동량 (손 전체 움직임 추정용)
+        for f in self.fingers:
+            k, n = f["key"], f["n"]
+            obs = fused.get(f["color"], [])
+            # 마커 배정에 쓰는 '직전 위치' = 최근에 실제로 본 마커만 (오래된 추정 위치는 화면에는 보이지만,
+            # 배정 기준으로 쓰면 다시 보인 진짜 마커가 거기서 멀다고 거부되어 영영 못 돌아옴)
+            prev = self.pts[k].copy()
+            prev[self.miss[k] > self.hold] = np.nan
+            if np.isfinite(prev).all(1).sum() < 2:
+                prev = None
+            if prev is not None:                                  # 추적 중이면 약한 후보(D435 depth)는 안 씀 → 광선으로만
+                obs = [o for o in obs if not o.get("weak")]
+            obs = dedupe(obs)
+            pen = [0.0 if o["src"] == "stereo" else (30.0 if o.get("weak") else 10.0) for o in obs]
+            sl = self.seglen[k] if self.seg_n[k] >= 10 else None
+            idx = order_chain([o["p"] for o in obs], n, prev, orient, pen=pen, seglen=sl)
+            if not self._plausible([obs[i]["p"] if i >= 0 else None for i in idx]):
+                idx[:] = -1
+            # 오래 잃어버린 칸 다시 잡기: 남은 점 중 이웃 칸 점에서 마디 길이만큼 떨어진 것 (일부만 보일 때 order_chain 은
+            # 직전 위치가 있는 칸에만 배정하므로, 이게 없으면 한번 잃은 마커가 다 같이 보일 때까지 안 돌아옴)
+            if (idx < 0).any() and (idx >= 0).any():
+                self._extend_chain(k, obs, idx)
+            # 학습한 마디 길이와 안 맞는 점은 버림 (손끝 마커가 가려져 엉뚱한 점이 들어오는 경우 → DIP 각이 튀는 주원인)
+            cand = [np.asarray(obs[i]["p"], float) if i >= 0 else None for i in idx]
+            if idx[n - 1] >= 0 and self._palm_bad(k, cand[n - 1]):   # 손바닥은 단단함: 손등 마커~MCP 거리가 학습값과 다르면 MCP 아님
+                idx[n - 1] = -1
+                cand[n - 1] = None
+            if idx[n - 1] >= 0 and k in HINGE_FINGERS and self._mcp_jump(k, cand[n - 1]):
+                idx[n - 1] = -1                                   # MCP(손바닥 위) 가 손 움직임과 따로 8mm 넘게 튐 → 이번 프레임은 잘못 잡힌 것
+                cand[n - 1] = None
+            for j in range(n):
+                if idx[j] < 0:
+                    continue
+                bad = self._seg_bad(k, j, cand)
+                if bad and (obs[idx[j]]["src"] != "stereo" or bad >= 2):
+                    idx[j] = -1
+                    cand[j] = None
+            old = self.pts[k].copy()
+            fresh = self.miss[k] <= self.hold                     # 직전 위치가 최근에 실제로 본 것인가 (오래된 추정은 기준으로 안 씀)
+            for j in range(n):
+                if idx[j] >= 0:
+                    X = np.asarray(obs[idx[j]]["p"], float)
+                    if j == n - 1 and k in HINGE_FINGERS and finite(old[j]) and self.miss[k][j] <= self.hold:
+                        pred = old[j] + self.hand_d                # MCP 는 손바닥과 같이 움직임 → 예측과 측정을 섞어서 떨림 감소
+                        self.pts[k][j] = pred + 0.4 * (X - pred)
+                    else:
+                        self.pts[k][j] = self._filt(self.pts[k][j], X)
+                    self.src[k][j], self.miss[k][j] = obs[idx[j]]["src"], 0
+            # 못 채운 칸: 직전 위치에서 15mm 이내를 지나는 광선이 있으면 그 광선 위 가장 가까운 점
+            free = list(rays.get(f["color"], []))
+            # 1) MCP: 손바닥 치수 + 광선  2) 나머지: 마디 길이 + 광선 (뿌리에서 손끝으로)  3) 그래도 남으면 직전 위치를 광선에 투영
+            if idx[n - 1] < 0 and free and self._palm_ready(k):
+                pr = self._palm_ray(k, free)
+                if pr is not None and not self._mcp_jump(k, pr[0]):
+                    X, qi = pr
+                    free.pop(qi)
+                    self.pts[k][n - 1] = self._filt(self.pts[k][n - 1], X)
+                    self.src[k][n - 1], self.miss[k][n - 1] = "palm", 0
+                    idx[n - 1] = -2
+            self._chain_from_rays(k, free, idx)
+            for j in range(n):
+                if idx[j] != -1 or not free:
+                    continue
+                if j == n - 1 and self._palm_ready(k):           # MCP: 손바닥 치수 + 광선 (잃어버렸어도 다시 찾음)
+                    pr = self._palm_ray(k, free)
+                    if pr is not None and self._mcp_jump(k, pr[0]):
+                        pr = None
+                    if pr is not None:
+                        X, qi = pr
+                        free.pop(qi)
+                        self.pts[k][j] = self._filt(self.pts[k][j], X)
+                        self.src[k][j], self.miss[k][j] = "palm", 0
+                        idx[j] = -2
+                    continue                                    # 손바닥 치수가 있으면 MCP 는 이 방법으로만 (직전 위치 투영은 드리프트)
+                if not finite(old[j]) or not fresh[j]:
+                    continue
+                dists = [ray_dist(old[j], r_["o"], r_["d"]) for r_ in free]
+                q = int(np.argmin(dists))
+                if dists[q] <= 15.0:
+                    w = old[j] - free[q]["o"]
+                    X = free[q]["o"] + np.dot(w, free[q]["d"]) * free[q]["d"]
+                    src = "ray"                                 # (광선 위 depth 를 쓰는 것도 시험했지만 실제 녹화에서 더 나빠서 안 씀)
+                    trial = [X if i == j else (self.pts[k][i] if idx[i] >= 0 else None) for i in range(n)]
+                    if self._seg_bad(k, j, trial) or (j == n - 1 and self._palm_bad(k, X)):
+                        continue
+                    free.pop(q)
+                    self.pts[k][j] = self._filt(self.pts[k][j], X)
+                    self.src[k][j], self.miss[k][j] = src, 0
+                    idx[j] = -2                                   # 채움 표시 (아래 '안 보임' 처리에서 제외)
+            self._learn_seg(k, obs, idx)
+            for j in range(n):
+                if idx[j] >= 0 and finite(old[j]) and fresh[j]:
+                    deltas.append(self.pts[k][j] - old[j])
+            seen_any[k] = bool((idx != -1).any())
+            # 안 보인 마커: 지우지 않고 계속 추정 (화면에서 손가락이 사라지지 않게).
+            #   같은 손가락에 보이는 마커가 있으면 가장 가까운(번호) 마커와 같이 움직임, 손가락 전체가 안 보이면 아래에서 손과 같이 움직임
+            for j in range(n):
+                if idx[j] != -1:
+                    continue
+                seen_ = [i for i in range(n) if idx[i] >= 0 and finite(old[i]) and fresh[i]]
+                if seen_ and finite(self.pts[k][j]):
+                    i = min(seen_, key=lambda q: abs(q - j))
+                    self.pts[k][j] = self.pts[k][j] + (self.pts[k][i] - old[i])
+                self.miss[k][j] += 1
+                if np.isfinite(self.pts[k][j]).all():
+                    self.src[k][j] = "hold" if self.miss[k][j] <= self.hold else "est"
+            self._check_direction(k)
+        # 손가락 전체가 안 보인 손가락 / 안 보인 손등 마커 → 이번 프레임 손 전체 이동량(보인 마커들 이동의 중앙값)만큼 같이 이동
+        if deltas:
+            hd = np.median(np.array(deltas), axis=0)
+            for f in self.fingers:
+                if not seen_any.get(f["key"], True):
+                    ok = np.isfinite(self.pts[f["key"]]).all(1)
+                    self.pts[f["key"]][ok] += hd
+            if self.ref is not None and self.ref_miss > 0:
+                self.ref = self.ref + hd
+        self._update_axis()
+        self._learn_palm()
+        for f in self.fingers:
+            k, n = f["key"], f["n"]
+            P = self.pts[k]
+            # 관절마다 '추정값' 표시: 그 각도에 쓰인 마커 중 hold_angle 프레임 넘게 안 보인 것이 있으면 (각도는 그래도 계산)
+            old_ = self.miss[k][::-1] > self.hold_angle          # 뿌리→손끝 순서
+            self.est[k] = [bool(old_[max(0, j - 1):j + 2].any() or (j == 0 and self.ref_miss > self.hold_angle))
+                           for j in range(n - 1)]
+            if k in HINGE_FINGERS and self.sign_ready:
+                self.angles[k] = finger_angles(P, self.ref, self.axis)
+            else:                                              # 엄지, 또는 굽힘 방향이 아직 안 정해짐 → 크기만 (부호 없음)
+                self.angles[k] = finger_angles(P, self.ref)
+                if k in HINGE_FINGERS:
+                    self.est[k] = [True] * (n - 1)
+            # 사람 관절로 불가능한 값(마커가 엉뚱하게 잡힌 경우): 사라지지 않게 가능한 범위로 자르고 '추정'(~) 표시
+            # (MCP 는 손등 마커 높이만큼 기준이 달라서 제외)
+            for j, a in enumerate(self.angles[k]):
+                if j > 0 and np.isfinite(a) and not (JOINT_RANGE[0] <= a <= JOINT_RANGE[1]):
+                    self.angles[k][j] = float(np.clip(a, *JOINT_RANGE))
+                    self.est[k][j] = True
+        self._smooth_output(t)
+        return self.angles
+
+    def _smooth_output(self, t):
+        """출력(관절 각도, 화면용 점)을 연속적으로: 손가락은 순간이동하지 않음.
+          1) 최근 3개 값의 중앙값 → 한 프레임만 튄 값 제거
+          2) 변화 속도 제한 (각도 max_rate deg/s, 점 max_speed mm/s) → 잘못 잡혔다 돌아올 때도 계단 대신 짧은 경사
+          3) 가벼운 평활 (시정수 tau 초)
+        원래 값은 self.angles_raw / self.pts 에 그대로 있음 (CSV 의 마커 좌표는 원래 값)."""
+        dt = float(np.clip(t - self.t_last, 0.004, 0.2)) if self.t_last is not None else 0.033
+        self.t_last = t
+        alpha = 1.0 - math.exp(-dt / self.tau)
+        mode = self.sign_ready
+        if mode != self._mode:                                # 부호 있는 각으로 바뀌는 순간: 필터 초기화 (정의가 달라짐)
+            self._mode = mode
+            self.a_hist = {f["key"]: [[] for _ in range(f["n"] - 1)] for f in self.fingers}
+            self.a_out = {f["key"]: [float("nan")] * (f["n"] - 1) for f in self.fingers}
+        for f in self.fingers:
+            k = f["key"]
+            raw = list(self.angles[k])
+            self.angles_raw[k] = raw
+            out = []
+            for j, a in enumerate(raw):
+                h = self.a_hist[k][j]
+                h.append(a)
+                del h[:-3]
+                vals = [v for v in h if np.isfinite(v)]
+                y = self.a_out[k][j]
+                if vals:
+                    target = float(np.median(vals))
+                    if not np.isfinite(y):
+                        y = target
+                    else:
+                        y += float(np.clip((target - y) * alpha, -self.max_rate * dt, self.max_rate * dt))
+                self.a_out[k][j] = y
+                out.append(y)
+            self.angles[k] = out
+            # 화면용 점
+            P, V = self.pts[k], self.vis[k]
+            for j in range(len(P)):
+                if not finite(P[j]):
+                    continue
+                if not finite(V[j]):
+                    V[j] = P[j]
+                    continue
+                d = (P[j] - V[j]) * alpha
+                n_ = float(_norm(d))
+                lim = self.max_speed * dt
+                V[j] = V[j] + (d if n_ <= lim else d * (lim / n_))
+        if self.ref is not None:
+            if self.vis_ref is None or not finite(self.vis_ref):
+                self.vis_ref = self.ref.copy()
+            else:
+                d = (self.ref - self.vis_ref) * alpha
+                n_ = float(_norm(d))
+                lim = self.max_speed * dt
+                self.vis_ref = self.vis_ref + (d if n_ <= lim else d * (lim / n_))
+

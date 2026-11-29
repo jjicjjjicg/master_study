@@ -19,9 +19,11 @@ marker_mask_view.py — 저장한 HSV 샘플(color_select/samples_<serial>.npz)�
      한번 인정된 마커는 (트래킹)
        - 움직여서 번지거나(모션 블러) 살짝 찌그러져도 직전 위치 근처면 계속 인정 (원형도 기준 절반까지)
        - 몇 프레임 놓쳐도 --hold(기본 6) 프레임 동안은 예상 위치에 유지 (점선 원 + "hold")
-  4) 개수 제한: 색마다 가장 안정적인(최근에 가장 꾸준히 잡힌) 마커 --expect(기본 1) 개만 센다.
+  4) 개수 제한: 색마다 가장 안정적인(최근에 가장 꾸준히 잡힌) 마커를 정해진 개수만 센다.
+     기본: 손 하나당 엄지 핑크 3, 검지 파랑 4, 중지 노랑 4 (--expect pink:3 blue:4 yellow:4)
+     D455 는 양손을 다 보므로 2배 (--hands D455:2 → 핑크 6, 파랑 8, 노랑 8)
      나머지는 세지 않고 회색 "extra 0.xx"(안정도)로만 표시. 한번 고른 마커는 계속 유지하고,
-     다른 덩어리가 훨씬 더 꾸준하면(안정도 +0.3 이상) 그때만 바꿈. --expect 0 = 제한 없음
+     다른 덩어리가 훨씬 더 꾸준하면(안정도 +0.3 이상) 그때만 바꿈. 개수 0 = 제한 없음
   5) (선택) 거리: --max-depth mm 를 주면 depth 가 그보다 먼 것 버림. depth 를 못 읽은 건 버리지 않음.
   6) (선택) 실제 지름: --size mm 를 주면 depth 로 계산한 지름이 size*0.5~1.8 밖이면 버림
   버린 덩어리는 회색으로 칠하고, 이유를 작게 표시 (round 0.42 / small / big / new 2/4 / far / size 23mm)
@@ -31,7 +33,7 @@ marker_mask_view.py — 저장한 HSV 샘플(color_select/samples_<serial>.npz)�
   dim  : 원본을 어둡게 흑백으로 + 잡힌 픽셀을 그 색으로 진하게 칠함 (기본, 제일 잘 보임)
   mask : 검은 바탕에 잡힌 픽셀만
   raw  : 원본 그대로 (동그라미 표시만)
-  잡힌 덩어리마다 동그라미 + 번호. 개수가 --expect(기본 1)와 같으면 초록 OK, 많으면 빨강 +N FALSE.
+  잡힌 덩어리마다 동그라미 + 번호. 개수가 정해진 개수와 같으면 초록 OK, 모자라면 주황 MISSING.
 
 저장 (color_select/maskview/ 아래)
   S : 스냅샷 → 폴더 하나에 화면(screen.png) + 카메라별 원본(raw_*.png)/마스크(mask_*.png, 원본 해상도)
@@ -41,7 +43,8 @@ marker_mask_view.py — 저장한 HSV 샘플(color_select/samples_<serial>.npz)�
 실행:
     conda activate rs_env
     python marker_mask_view.py --res 1280x720
-    python marker_mask_view.py --expect 1          # 색마다 정상 마커 개수 (기본 1)
+    python marker_mask_view.py --expect pink:3 blue:4 yellow:4 --hands D455:2   # 기본값과 같음
+    python marker_mask_view.py --expect 1 --hands             # 모든 색 1개씩, 모든 카메라 한 손
     python marker_mask_view.py --circ 0.7 --stable 4 --px-range 6 80
     python marker_mask_view.py --max-depth 800                  # 80cm 보다 먼 배경도 버리기
     python marker_mask_view.py --no-xyz                         # 3D 좌표 끄기 (depth 안 받음)
@@ -255,11 +258,14 @@ def analyze(cam, it, rngs, on, cfg, tracks):
                 t["vy"] = 0.5 * t["vy"] + 0.5 * (b["y"] - t["y"])
                 t["x"], t["y"], t["hits"], t["miss"], t["b"] = b["x"], b["y"], t["hits"] + 1, 0, b
                 t["conf"] = t["conf"] or t["hits"] >= cfg["stable"]
-                t["stab"] = 0.9 * t["stab"] + 0.1          # 최근 프레임 중 잡힌 비율 (안정도, 0~1)
+                t["age"] += 1                               # 안정도 = 최근 프레임 중 잡힌 비율 (0~1)
+                a_ = max(0.1, 1.0 / t["age"])               # 새 트랙은 지금까지의 평균, 오래되면 최근 ~10프레임
+                t["stab"] = (1 - a_) * t["stab"] + a_
                 b.pop("why", None)
             for t in tr:
                 if id(t) not in got_t:
-                    t["stab"] *= 0.9
+                    t["age"] += 1
+                    t["stab"] *= 1 - max(0.1, 1.0 / t["age"])
                     t["miss"] += 1
                     t["x"], t["y"], t["b"] = t["px"], t["py"], None
                     t["vx"] *= 0.5
@@ -268,13 +274,15 @@ def analyze(cam, it, rngs, on, cfg, tracks):
             for b in strict:
                 if id(b) not in got_b:                        # 새로 나타난 후보 → 새 트랙
                     tr.append(dict(x=b["x"], y=b["y"], vx=0.0, vy=0.0, hits=1, miss=0, conf=cfg["stable"] <= 1, b=b,
-                                   px=b["x"], py=b["y"], stab=0.1, sel=False))
+                                   px=b["x"], py=b["y"], stab=1.0, age=1, sel=False))
             # ---- 색마다 가장 안정적인 마커 expect 개만 (나머지는 세지 않음)
             # 이미 고른 마커는 계속 유지 (번갈아 바뀌지 않게). 다른 것이 훨씬 더 안정적이면(+0.3) 그때 바꿈.
             conf = [t for t in tr if t["conf"]]
-            conf.sort(key=lambda t: (t["stab"] + (0.3 if t["sel"] else 0.0), t["hits"]), reverse=True)
+            # 유지 보너스는 0.5초(15프레임) 이상 따라간 마커만 (시작 직전에 우연히 먼저 잡힌 가짜가 버티지 않게)
+            conf.sort(key=lambda t: (t["stab"] + (0.3 if t["sel"] and t["age"] >= 15 else 0.0), t["hits"]),
+                      reverse=True)
             for j, t in enumerate(conf):
-                t["sel"] = cfg["expect"] <= 0 or j < cfg["expect"]
+                t["sel"] = cfg["expect"].get(k, 1) <= 0 or j < cfg["expect"].get(k, 1)
             extra = 0
             for t in tr:
                 b = t["b"]
@@ -310,7 +318,7 @@ def analyze(cam, it, rngs, on, cfg, tracks):
             for b in keep:
                 if b["lab"] is not None:
                     b["xyz"] = cam.xyz_at(b["x"], b["y"], it["depth"])
-        res[k] = dict(mask=acc, all=m, blobs=keep, rejected=rejected, extra=extra,
+        res[k] = dict(mask=acc, all=m, blobs=keep, rejected=rejected, extra=extra, expect=cfg["expect"].get(k, 1),
                       pixels=int(sum(b["area"] for b in keep)))
     return res
 
@@ -392,21 +400,22 @@ def draw_overlay(img, cam, res, rngs, sc, tf, expect, frozen, warn, rec):
     tf = tf * 0.85
     th = 2 if tf >= 0.75 else 1
     lh = int(cv2.getTextSize("Ag", FONT, tf, th)[0][1] * 1.8)
-    cw = cv2.getTextSize("purple  9  +9 FALSE  999999px", FONT, tf, th)[0][0] + 16
+    cw = cv2.getTextSize("purple  9/9  +9 FALSE  999999px", FONT, tf, th)[0][0] + 16
     y0 = H - lh * (len(rows) + 1) - 8
     roi = img[max(0, y0):H, 0:min(W, cw)]
     roi[:] = (roi * 0.45).astype(np.uint8)
     y = y0 + lh
-    put(img, f"color   n   (expect {expect})", (8, y), tf * 0.9, (170, 170, 170), th)
+    put(img, "color   n / expect", (8, y), tf * 0.9, (170, 170, 170), th)
     for k in rows:
         y += lh
         if k is None:
             put(img, "1-6: turn colors on", (8, y), tf, (170, 170, 170), th)
             continue
         nb = len(res[k]["blobs"])
-        s, col = status(nb, expect)
-        put(img, f"{k:7s}{nb:2d}", (8, y), tf, DRAW[k], th)
-        x2 = 8 + cv2.getTextSize(f"{k:7s}{nb:2d}  ", FONT, tf, th)[0][0]
+        ex = res[k].get("expect", expect)
+        s, col = status(nb, ex)
+        put(img, f"{k:7s}{nb:2d}/{ex}", (8, y), tf, DRAW[k], th)
+        x2 = 8 + cv2.getTextSize(f"{k:7s}{nb:2d}/{ex}  ", FONT, tf, th)[0][0]
         put(img, s, (x2, y), tf, col, th)
         x3 = x2 + cv2.getTextSize("+9 FALSE  ", FONT, tf, th)[0][0]
         put(img, f"{res[k]['pixels']}px", (x3, y), tf * 0.8, (170, 170, 170), th)
@@ -431,8 +440,9 @@ def count_rows(cams, results, expect):
     for c in cams:
         for k, r in results.get(c.serial, {}).items():
             nb = len(r["blobs"])
-            out.append(dict(camera=c.label, serial=c.serial, color=k, blobs=nb, expect=expect,
-                            status=status(nb, expect)[0], pixels=r["pixels"],
+            ex = r.get("expect", expect)
+            out.append(dict(camera=c.label, serial=c.serial, color=k, blobs=nb, expect=ex,
+                            status=status(nb, ex)[0], pixels=r["pixels"],
                             rejected=len(r["rejected"]),
                             held=sum(1 for b in r["blobs"] if b.get("held")), extra=r.get("extra", 0),
                             **marker_cols(r["blobs"])))
@@ -457,7 +467,10 @@ def main():
     ap.add_argument("--res", default="1280x720")
     ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--data-dir", default=str(DATA_DIR))
-    ap.add_argument("--expect", type=int, default=1, help="색마다 셀 마커 개수 (가장 안정적인 것부터, 기본 1, 0=제한 없음)")
+    ap.add_argument("--expect", nargs="*", default=["pink:3", "blue:4", "yellow:4"],
+                    help="손 하나당 색별 마커 개수 '색:개수' (기본 pink:3 blue:4 yellow:4). 숫자 하나면 모든 색. 0=제한 없음")
+    ap.add_argument("--hands", nargs="*", default=["D455:2"],
+                    help="카메라별 보이는 손 개수 '모델 또는 serial:개수' (기본 D455:2, 나머지 1). 빈 값이면 전부 1")
     ap.add_argument("--circ", type=float, default=0.65, help="원형도 최소값 (원=1, 높일수록 엄격)")
     ap.add_argument("--px-range", type=float, nargs=2, default=[6, 80], metavar=("MIN", "MAX"),
                     help="허용 덩어리 지름(px)")
@@ -483,6 +496,28 @@ def main():
             print(f"열기 실패 {s}: {e}")
     if not cams:
         return
+
+    per_hand = {}
+    for e in args.expect:
+        if ":" in e:
+            kk, vv = e.split(":")
+            per_hand[kk.strip().lower()] = int(vv)
+        else:
+            per_hand.update({kk: int(e) for kk in MARKER_KEYS})
+    hands = {}
+    for e in args.hands:
+        kk, vv = e.split(":")
+        hands[kk.strip().lower()] = int(vv)
+
+    def expect_of(c):
+        model = getattr(c, "model", "").replace("Intel ", "").replace("RealSense ", "").strip().lower()
+        h = hands.get(c.serial.lower(), hands.get(model, 1))
+        return {kk: per_hand.get(kk, 1) * h for kk in MARKER_KEYS}
+
+    expects = {c.serial: expect_of(c) for c in cams}
+    for c in cams:
+        e = expects[c.serial]
+        print(f"  {c.label}: 개수 " + ", ".join(f"{kk} {e[kk]}" for kk in MARKER_KEYS if kk in per_hand))
 
     st = dict(filter=True, on={k: False for k in MARKER_KEYS}, clean=True, view="dim", frozen=False, full=False, msg=("", 0))
     ranges, warns = {}, {}
@@ -542,7 +577,7 @@ def main():
                     tracks[c.serial].clear()
                 cfg = dict(filter=st["filter"], circ=args.circ, px=args.px_range, size=args.size,
                            max_depth=args.max_depth, stable=args.stable, hold=args.hold, xyz=args.xyz,
-                           expect=args.expect)
+                           expect=expects[c.serial])
                 results[c.serial] = analyze(c, it, ranges.get(c.serial, {}), st["on"], cfg, tracks[c.serial])
                 seen[c.serial] = key
 
@@ -574,7 +609,7 @@ def main():
                     return
                 res = results.get(c.serial, {})
                 tile = colorize(it["color"], res, st["view"], (tw, th_))
-                draw_overlay(tile, c, res, ranges.get(c.serial, {}), sc, tf, args.expect, st["frozen"],
+                draw_overlay(tile, c, res, ranges.get(c.serial, {}), sc, tf, 1, st["frozen"],
                              warns.get(c.serial), rec is not None)
                 cv2.rectangle(tile, (0, 0), (tw - 1, th_ - 1), (90, 90, 90), 1)
                 canvas[y0:y0 + th_, x0:x0 + tw] = tile
@@ -609,7 +644,7 @@ def main():
                 while rec["n"] < int((now - rec["t0"]) * REC_FPS) + 1:
                     rec["writer"].write(fr)
                     rec["n"] += 1
-                write_csv(rec["csv"], count_rows(cams, results, args.expect),
+                write_csv(rec["csv"], count_rows(cams, results, 1),
                           dict(time_s=f"{now - rec['t0']:.3f}"), append=True)
 
             k = cv2.waitKey(1) & 0xFF
@@ -647,11 +682,11 @@ def main():
                         continue
                     res = results.get(c.serial, {})
                     full = colorize(it["color"], res, "dim" if st["view"] == "raw" else st["view"])
-                    draw_overlay(full, c, res, ranges.get(c.serial, {}), 1.0, 0.8, args.expect, False,
+                    draw_overlay(full, c, res, ranges.get(c.serial, {}), 1.0, 0.8, 1, False,
                                  warns.get(c.serial), False)
                     cv2.imencode(".png", it["color"])[1].tofile(str(d / f"raw_{c.serial}.png"))
                     cv2.imencode(".png", full)[1].tofile(str(d / f"mask_{c.serial}.png"))
-                rows_ = count_rows(cams, results, args.expect)
+                rows_ = count_rows(cams, results, 1)
                 write_csv(d / "counts.csv", rows_)
                 write_csv(out_root / "counts_log.csv", rows_,
                           dict(time=f"{stamp:%Y-%m-%d %H:%M:%S}", snapshot=d.name), append=True)
