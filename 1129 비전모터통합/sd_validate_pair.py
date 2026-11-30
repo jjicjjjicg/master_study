@@ -52,7 +52,7 @@ def common(p):
     p.add_argument("--f-max", type=float, default=4.0, help="스프링-댐퍼 힘 상한 [N]")
     p.add_argument("--out", default=os.path.join(HERE, "sd_results"))
     p.add_argument("--tau", type=float, default=0.05, help="B = tau × K [s]")
-    p.add_argument("--ready", type=float, default=4.0, help="시행 전 준비 시간 [s]")
+    p.add_argument("--ready", type=float, default=10.0, help="시행 전 준비 시간 [s] (지시문을 읽는 시간)")
 
 
 # ═══════════════════════════════════════════════════════ 실험 틀
@@ -213,7 +213,7 @@ def p1(args):
                 if K > stop_at:
                     print(f"[{act}] K {K:g} 건너뜀 (더 작은 K 에서 불안정)")
                     continue
-                mons = [V.hf_monitor(thr[g], {}, g) for g in (A, B)]
+                mons = [V.hf_monitor(thr[g], {}, g, hold=args.hold, osc=args.osc, osc_win=1.5) for g in (A, B)]
                 if not ex.trial(f"{act}_K{K:g}", act, f"{P1_MSG[act]}  K {K:g}", args.duration, K=K, sim=sim, monitor=lambda r, dt, mons=mons: [m(r, dt) for m in mons]):
                     return
                 if ex.trials[-1]["flag"]:
@@ -247,7 +247,7 @@ def report_p1(folder):
             ok = x[x["stable"] == "Y"]["K"]
             kmax[act] = float(ok.max()) if len(ok) else float("nan")
     write_summary(folder, "P1 두 사람 안정성", [("시행별", res.round(4) if len(res) else "(시행 없음)"), ("동작별 최대 안정 K (시험한 범위 안)", str(kmax)),
-                  ("읽는 법", "hf_q_rms = 굽힘의 3 Hz 이상 성분 크기 (장갑마다). 어느 한쪽이라도 기준(thr = 기준 시행 바닥값 × 배수)을 0.25 s 넘으면 스프링을 끄고 "
+                  ("읽는 법", "hf_q_rms = 굽힘의 3 Hz 이상 성분 크기 (장갑마다). 어느 한쪽이라도 기준(thr = 기준 시행 바닥값 × 배수)을 1 s 계속 넘고, 그 성분이 최근 1.5초 안에 기준 크기 이상으로 8번 넘게 방향을 바꾸면(= 떨림이 이어지면) 스프링을 끄고 "
                               "더 큰 K 는 건너뜀. sat = 결합력 지령이 상한에 걸려 있던 시간 비율.")], dict(rows=rows, k_max_stable=kmax))
 
 
@@ -566,7 +566,9 @@ def main():
     p.add_argument("--K", type=float, nargs="+", default=[3, 6, 10, 15])
     p.add_argument("--actions", nargs="+", default=["lead", "release"], choices=["lead", "release"])
     p.add_argument("--duration", type=float, default=10.0)
-    p.add_argument("--thr-mult", type=float, default=4.0); p.add_argument("--thr-min", type=float, default=0.004)
+    p.add_argument("--thr-mult", type=float, default=4.0); p.add_argument("--thr-min", type=float, default=0.01)
+    p.add_argument("--osc", type=int, default=8, help="불안정 판정에 필요한 방향 바뀜 횟수 (최근 1.5초, 기준 크기 이상). 0 = 크기만 봄")
+    p.add_argument("--hold", type=float, default=1.0, help="기준을 이 시간[s] 계속 넘어야 불안정으로 봄")
     p.set_defaults(fn=p1)
     p = sub.add_parser("p2"); common(p)
     p.add_argument("--K", type=float, default=6.0)

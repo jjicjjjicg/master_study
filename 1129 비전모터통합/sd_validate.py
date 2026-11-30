@@ -243,9 +243,11 @@ def trials_of(d):
 
 
 # ═══════════════════════════════════════════════════════ E1 안정성
-def hf_monitor(thr, stats, g, fc=3.0, hold=0.25, warm=1.0):
-    """내 굽힘 q 의 3 Hz 이상 성분 크기를 재고, thr 을 hold 초 넘으면 스프링을 끈다 (thr=None 이면 재기만)."""
-    st = dict(x=None, y1=0.0, y2=0.0, ms=0.0, over=0.0, t=0.0)
+def hf_monitor(thr, stats, g, fc=3.0, hold=0.25, warm=1.0, osc=0, osc_win=1.0):
+    """내 굽힘 q 의 3 Hz 이상 성분 크기를 재고, thr 을 hold 초 넘으면 스프링을 끈다 (thr=None 이면 재기만).
+    osc > 0 이면 거기에 더해, 최근 osc_win 초 안에 그 성분이 thr 을 넘는 크기로 osc 번 이상 방향을 바꿨을 때만 끈다.
+    (2026-11-30 P1: 가만히 있던 손가락이 한 번 움직이기만 해도 '불안정'으로 잡혔다 — 한 번의 빠른 움직임과 진동을 가르기 위함)"""
+    st = dict(x=None, y1=0.0, y2=0.0, ms=0.0, over=0.0, t=0.0, sgn=0, flips=[])
     stats.update(sum=0.0, n=0, peak=0.0)
 
     def mon(run, dt):
@@ -267,6 +269,16 @@ def hf_monitor(thr, stats, g, fc=3.0, hold=0.25, warm=1.0):
         if thr is None or run.flag:
             return
         st["over"] = st["over"] + dt if rms > thr else 0.0
+        if osc:
+            sg = 1 if y2 > thr else (-1 if y2 < -thr else 0)
+            if sg and sg != st["sgn"]:
+                if st["sgn"]:
+                    st["flips"].append(st["t"])
+                st["sgn"] = sg
+            st["flips"] = [x for x in st["flips"] if st["t"] - x <= osc_win]
+            stats["flips"] = max(stats.get("flips", 0), len(st["flips"]))
+            if len(st["flips"]) < osc:
+                return
         if st["over"] >= hold:
             run.flag = 1
             run.event("UNSTABLE_STOP")

@@ -447,7 +447,7 @@ class SimRig:
             if self.q in (0.0, 1.0):
                 self.qd = 0.0
         for i, m in enumerate((self.f.flex, self.f.ext)):
-            m.deg_raw = self.th[i]
+            m.deg_raw = self.th[i] * getattr(m, "enc_sign", 1)      # 엔코더 방향이 반대로 배선된 모터도 같은 결과가 나오게
 
 
 class SimVision:
@@ -473,7 +473,11 @@ class SimVision:
             tot = (q + random.gauss(0, 0.008)) * self.q_full
             if random.random() < 0.02:
                 tot += random.choice((-1, 1)) * 60.0
-            hands[h] = {fk: dict(deg=[tot / 3] * 3, rel=[tot / 3] * 3, est=[0, 0, 0], curl=None) for fk in VIS_FINGER.values()}
+            if isinstance(h, tuple):                        # 손가락이 여럿일 때: (손, 손가락) 마다 따로
+                nj = 2 if h[1] == "T" else 3
+                hands.setdefault(h[0], {})[VIS_FINGER[h[1]]] = dict(deg=[tot / nj] * nj, rel=[tot / nj] * nj, est=[0] * nj, curl=None)
+            else:
+                hands[h] = {fk: dict(deg=[tot / 3] * 3, rel=[tot / 3] * 3, est=[0, 0, 0], curl=None) for fk in VIS_FINGER.values()}
         self.latest = (dict(t=now - 0.02, seq=self.seq, hands=hands), now)
 
 
@@ -481,16 +485,20 @@ class SimVision:
 class Rig:
     """모터·비전을 열고, 제어 루프를 돌리고, 기록한다."""
 
-    def __init__(self, args, units):
-        """units: [(glove, hand)] — 실제로 쓰는 장갑과 그 비전 손 이름"""
+    def __init__(self, args, units, fingers=None):
+        """units: [(glove, hand)] — 실제로 쓰는 장갑과 그 비전 손 이름.
+        fingers: 한 번에 다룰 손가락들 (예: ["T", "I", "M"]). 없으면 args.finger 하나 (지금까지의 동작).
+        손가락이 여럿이면 rig.fingers 의 이름은 '장갑_손가락' (예: G1_I) 이 된다."""
         self.args, self.sim = args, bool(args.sim)
+        self.finger_ids = list(fingers) if fingers else [args.finger]
+        self.multi = len(self.finger_ids) > 1
         self.hw = load_hw()
         if self.sim:
             self.hw.DAQ_AVAILABLE = False               # --sim 은 하드웨어를 건드리지 않는다
         # 장력을 내리는 속도를 올리는 속도와 같게 (원래 12 N/s). 한쪽 텐던만 당기는 방식에서는 힘의 방향이 바뀔 때
         # 먼저 당기던 쪽이 빨리 풀려야 두 텐던이 겹쳐 당기지 않는다.
         self.hw.RAMP_DOWN = 400.0                       # 내리는 건 사실상 즉시 (힘 변화율은 F_RATE 가 이미 제한함)
-        keys = [f"{g}_{args.finger}_{t}" for g, _ in units for t in ("FLEX", "EXT")]
+        keys = [f"{g}_{fid}_{t}" for g, _ in units for fid in self.finger_ids for t in ("FLEX", "EXT")]
         self.bank = self.hw.AOBank(self.hw.MOTOR_SPECS, keys)      # 쓰는 모터만 연다 (채널이 적을수록 루프가 빠름)
         self.rx = None
         if not self.sim:
@@ -509,12 +517,13 @@ class Rig:
         self.t0 = time.perf_counter()
         self.rigs = {}
 
-    def add_finger(self, glove, hand, lmap, human=None):
-        est = BendEstimator(self.rx, hand, self.args.finger, lmap["q_full_deg"])
-        f = Finger(self.hw, self.bank, glove, self.args.finger, est, lmap)
-        self.fingers[glove] = f
+    def add_finger(self, glove, hand, lmap, human=None, finger=None):
+        fid = finger or self.args.finger
+        est = BendEstimator(self.rx, hand, fid, lmap["q_full_deg"])
+        f = Finger(self.hw, self.bank, glove, fid, est, lmap)
+        self.fingers[f"{glove}_{fid}" if self.multi else glove] = f
         if self.sim:
-            self.rigs[hand] = SimRig(f, human)
+            self.rigs[(hand, fid) if self.multi else hand] = SimRig(f, human)
             if self.rx is None:
                 self.rx = SimVision(self.rigs, 170.0)
             for fg in self.fingers.values():
@@ -590,6 +599,7 @@ class Rig:
                     if log_row is not None:
                         w.writerow([f"{v:.4f}" if isinstance(v, float) else v for v in log_row(dt, now)])
                 if keep is False:
+                    self.running = False            # 할 일이 끝남 → 상태 창도 저절로 닫힌다 (보정이 끝났는데 창이 '푸는 중'으로 남아 있던 문제)
                     break
                 el = time.perf_counter() - now
                 if el < PERIOD:
@@ -618,7 +628,7 @@ def gui(rig, bars, title):
     import tkinter as tk
     root = tk.Tk()
     root.title(title + "   (Space/Esc = 정지)")
-    W, H = 820, 60 + 46 * 5
+    W, H = 820, 60 + 46 * max(5, len(bars()[0]))
     cv = tk.Canvas(root, width=W, height=H, background="white")
     cv.pack(fill="both", expand=True)
     root.bind("<space>", lambda e: rig.stop("사용자"))
@@ -703,7 +713,12 @@ def old_span(glove, finger):
 
 
 PAY_MARGIN = 40.0       # deg  풀기 여유
-CAL_PAY_EXT, CAL_PAY_FLEX = 0.2, 0.3        # N  보정 중 반대쪽 풀기 지령 (기존 sweep 과 같은 값)
+CAL_PAY_EXT, CAL_PAY_FLEX = 0.2, 0.3        # N  보정 중 반대쪽 풀기 지령 (기존 sweep 과 같은 값). --pay-ext / --pay-flex 로 바꿀 수 있음
+# 2026-11-30: '튀면서 과하게 풀리던' G1 검지 EXT 는 엔코더 선이 빠져 풀린 양이 0 으로 읽힌 것이었다 (풀기 한도에 닿지 않음).
+# 그때 넣은 풀기 속도 제한(500°/s)은 풀기를 150~300°/s 로 묶어 EXT 지도를 좁게 만들었다
+# (G2 검지 EXT: 제한 전 -95 → -1082°, 제한 후 248 → -170°. 이 지도로 P1 이 'EXT 보정 범위 벗어남'으로 정지).
+# 그래서 기본은 제한 없음. 필요할 때만 --pay-vmax 로 켠다.
+CAL_PAY_VMAX = None     # deg/s  (None = 제한 없음) 풀리는 속도가 이 값에 가까워질수록 풀기 지령을 0 으로
 
 
 def cmd_calib(args):
@@ -722,7 +737,14 @@ def cmd_calib(args):
     ratio = se / max(sf, 1.0)
     travel = sf * args.travel
     st = dict(phase="takeup", t=0.0, T=0.0, rep=0, rows=[], f0=0.0, e0=0.0, sign=1.0, ebase=0.0,
-              msg="손가락을 편 채 힘을 빼세요 (늘어짐 감는 중)")
+              msg="손가락을 편 채 힘을 빼세요 (늘어짐 감는 중)", log=[])
+    global CAL_PAY_EXT, CAL_PAY_FLEX, CAL_PAY_VMAX
+    if getattr(args, "pay_vmax", None):
+        CAL_PAY_VMAX = args.pay_vmax
+    if getattr(args, "pay_ext", None) is not None:
+        CAL_PAY_EXT = args.pay_ext
+    if getattr(args, "pay_flex", None) is not None:
+        CAL_PAY_FLEX = args.pay_flex
 
     def go(phase, msg=None):
         st.update(phase=phase, t=0.0)
@@ -776,9 +798,16 @@ def cmd_calib(args):
                 if st["rep"] >= args.reps:
                     return False
                 go("takeup", "다음 회 준비 (늘어짐 감는 중)")
+        if CAL_PAY_VMAX:                                      # (옵션) 풀기 지령을 속도에 따라 줄임
+            if fN < 0.0:
+                fN *= max(0.0, 1.0 - abs(f.flex.vel) / CAL_PAY_VMAX)
+            if eN < 0.0:
+                eN *= max(0.0, 1.0 - abs(f.ext.vel) / CAL_PAY_VMAX)
         f.flex.target_N, f.ext.target_N = fN, eN
         if ph in ("flex", "flex_release", "ext", "ext_release") and f.est.ok:
             st["rows"].append((f.est.raw_deg, f.flex.deg, f.ext.deg, ph))
+        st["log"].append((round(now - rig.t0, 4), ph, st["rep"], round(st["T"], 3), round(fN, 3), round(eN, 3), round(f.flex.deg, 1), round(f.ext.deg, 1),
+                          round(f.flex.vel, 1), round(f.ext.vel, 1), round(f.est.raw_deg, 2) if f.est.raw_deg == f.est.raw_deg else "", int(f.est.ok)))
         return True
 
     def bars():
@@ -794,6 +823,14 @@ def cmd_calib(args):
         run_with_gui(rig, lambda: rig.loop(step), bars, f"길이 지도 만들기 {args.glove}-{args.finger}", not args.no_gui)
     finally:
         rig.close()
+    if st["log"] and not args.sim:                            # 보정의 매 틱 기록 (성공·실패와 관계없이 남긴다)
+        os.makedirs(LOG_DIR, exist_ok=True)
+        lp = os.path.join(LOG_DIR, time.strftime(f"%Y%m%d_%H%M%S_calib_{args.glove}_{args.finger}.csv"))
+        with open(lp, "w", newline="", encoding="utf-8-sig") as fp:
+            w = csv.writer(fp)
+            w.writerow(["t", "phase", "rep", "T_pull_N", "flex_cmd_N", "ext_cmd_N", "flex_deg", "ext_deg", "flex_vel", "ext_vel", "vision_deg", "vision_ok"])
+            w.writerows(st["log"])
+        print("보정 기록:", lp, f"(풀기 한도: EXT 는 FLEX 가 감긴 양 × {ratio:.2f} + {PAY_MARGIN:.0f}°, 풀기 지령 EXT {CAL_PAY_EXT:g} N / FLEX {CAL_PAY_FLEX:g} N)")
     rows = st["rows"]
     if rig.estop or len(rows) < 300:
         print(f"보정 실패: 기록 {len(rows)}개" + (f", 정지: {rig.estop_msg}" if rig.estop else f" ({f.est.why or '비전 확인'})"))
@@ -809,6 +846,14 @@ def cmd_calib(args):
     print(f"  굽힘 범위 {out['q_zero_deg']:.0f}~{out['q_zero_deg'] + out['q_full_deg']:.0f}° (q 0~1),  "
           f"FLEX {out['flex_deg'][0]:.0f} → {out['flex_deg'][-1]:.0f}°,  EXT {out['ext_deg'][0]:.0f} → {out['ext_deg'][-1]:.0f}°,  표본 {len(rows)}")
     print("  굽힘/폄 사이 차이(같은 굽힘에서 스풀 각도 폭, 중앙값): FLEX %.0f°, EXT %.0f°" % (out["hyst_flex_deg"], out["hyst_ext_deg"]))
+    fs_, es_ = out["flex_deg"][-1] - out["flex_deg"][0], out["ext_deg"][0] - out["ext_deg"][-1]
+    if es_ < 0.9 * fs_:
+        print(f"  ※ 주의: EXT 가 풀린 폭({es_:.0f}°)이 FLEX 가 감긴 폭({fs_:.0f}°)보다 작다. 이 지도로는 굽힐 때 EXT 가 손가락을 막거나 "
+              "'보정 범위 벗어남' 정지가 날 수 있다. EXT 텐던이 스풀에 엉키지 않았는지 보고 다시 보정.")
+    ends = [r[1] for r in st["log"] if r[1] == "ext_release"]
+    last_open = [r[10] for r in st["log"] if r[1] == "ext_release" and r[10] != ""]
+    if last_open and min(last_open[-50:]) - out["q_zero_deg"] > 0.25 * out["q_full_deg"]:
+        print(f"  ※ 주의: 마지막 회에 EXT 로 당겨도 손가락이 다 펴지지 않았다 (굽힘 {min(last_open[-50:]):.0f}°). 장갑 착용, FLEX 텐던 걸림을 확인.")
 
 
 def build_map(rows, args):
@@ -995,6 +1040,15 @@ class SpringRun:
             return True
         self.level = min(1.0, self.level + dt / 2.0) if self.spring_on else max(0.0, self.level - dt / 0.5)
         vis = all(f.est.ok for f in fs)
+        self.couple(fs, dt, vis)
+        for m in list(self.monitors):
+            m(self, dt)
+        if self.duration and self.t >= self.duration:
+            return False
+        return True
+
+    def couple(self, fs, dt, vis):
+        """스프링-댐퍼 힘을 계산해 각 손가락의 제어에 넘긴다 (장갑 2개 또는 장갑 1개 + 가상 상대)."""
         if self.pair:
             f1, f2 = fs
             for f, o, g in ((f1, f2, self.names[0]), (f2, f1, self.names[1])):
@@ -1013,11 +1067,6 @@ class SpringRun:
             else:
                 Fp = self.level * max(-F_MAX, min(F_MAX, self.partner_gain * (f.est.q - pt.q)))
             pt.step(Fp if vis and not f.mismatch else 0.0, dt)
-        for m in list(self.monitors):
-            m(self, dt)
-        if self.duration and self.t >= self.duration:
-            return False
-        return True
 
     def header(self):
         h = ["t", "unix_time_s", "dt", "phase", "estop", "trial", "cond", "event", "ref", "flag", "level", "partner_kind", "partner_q", "partner_qd"]
@@ -1107,6 +1156,9 @@ def main():
     c.add_argument("--rate", type=float, default=0.4, help="장력을 올리는 속도 [N/s]")
     c.add_argument("--t-cap", type=float, default=4.5, help="굽힘(FLEX) 장력 상한 [N]")
     c.add_argument("--t-cap-ext", type=float, default=4.0, help="폄(EXT) 장력 상한 [N]")
+    c.add_argument("--pay-vmax", type=float, default=None, help="보정 중 풀기 속도 제한 [deg/s] (기본 없음)")
+    c.add_argument("--pay-ext", type=float, default=None, help="보정 중 EXT 풀기 지령 [N] (기본 0.2). 과하게 풀리면 줄인다")
+    c.add_argument("--pay-flex", type=float, default=None, help="보정 중 FLEX 풀기 지령 [N] (기본 0.3)")
     c.add_argument("--travel", type=float, default=0.8, help="FLEX 스풀이 기존 텐던 지도 스팬의 이 비율만큼 감기면 굽힘 끝")
     c.set_defaults(fn=cmd_calib)
     r = sub.add_parser("run", help="스프링-댐퍼 실행")
