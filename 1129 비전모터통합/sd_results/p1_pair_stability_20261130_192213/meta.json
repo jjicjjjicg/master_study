@@ -1,0 +1,183 @@
+{
+ "experiment": "p1_pair_stability",
+ "start": "2026-11-30 19:22:14",
+ "sim": false,
+ "pair": true,
+ "roles": {
+  "patient": "G1",
+  "therapist": "G2"
+ },
+ "hands": {
+  "G1": "H1",
+  "G2": "H2"
+ },
+ "args": {
+  "cmd": "p1",
+  "pair": [
+   "G1:H1",
+   "G2:H2"
+  ],
+  "finger": "I",
+  "sim": false,
+  "no_gui": false,
+  "f_max": 4.0,
+  "out": "C:\\Users\\NREL_Synergy\\Desktop\\kjh\\졸업연구_손재활시스템\\제어코드\\1111_이후\\1129 비전모터통합\\sd_results",
+  "tau": 0.05,
+  "ready": 15.0,
+  "K": [
+   3.0,
+   6.0,
+   10.0,
+   15.0,
+   20.0
+  ],
+  "actions": [
+   "lead",
+   "release"
+  ],
+  "duration": 10.0,
+  "thr_mult": 4.0,
+  "thr_min": 0.01,
+  "osc": 8,
+  "hold": 1.0,
+  "B": 0.0,
+  "K1": null,
+  "K2": null,
+  "B1": null,
+  "B2": null,
+  "partner": "clamp:0.3",
+  "glove": null,
+  "hand": null
+ },
+ "map": {
+  "q_zero_deg": 8.7,
+  "q_full_deg": 142.5,
+  "date": "2026-11-30 18:57:55"
+ },
+ "maps": {
+  "G1": {
+   "q_zero_deg": 8.7,
+   "q_full_deg": 142.5,
+   "date": "2026-11-30 18:57:55",
+   "hyst_flex_deg": 138.3,
+   "hyst_ext_deg": 648.5
+  },
+  "G2": {
+   "q_zero_deg": 26.4,
+   "q_full_deg": 137.0,
+   "date": "2026-11-30 19:01:16",
+   "hyst_flex_deg": 152.8,
+   "hyst_ext_deg": 655.0
+  }
+ },
+ "constants": {
+  "PERIOD": 0.008,
+  "DEADBAND": 0.02,
+  "F_RATE": 40.0,
+  "T_TAKE": 0.9,
+  "T_PAYOUT": 1.2,
+  "VIS_FC": 6.0,
+  "VIS_SLEW": 5.0,
+  "F_HANDOVER": 1.2,
+  "V_AGON": 1800.0
+ },
+ "thr": {
+  "lead": {
+   "G1": 0.034312012789736106,
+   "G2": 0.11650827755706888
+  },
+  "release": {
+   "G1": 0.025929646754070574,
+   "G2": 0.08523007564256437
+  }
+ },
+ "trials": [
+  {
+   "trial": "lead_BASE",
+   "cond": "lead",
+   "flag": 0,
+   "K_G1": 3.0,
+   "K_G2": 3.0
+  },
+  {
+   "trial": "lead_K3",
+   "cond": "lead",
+   "flag": 0,
+   "K_G1": 3.0,
+   "K_G2": 3.0
+  },
+  {
+   "trial": "lead_K6",
+   "cond": "lead",
+   "flag": 0,
+   "K_G1": 6.0,
+   "K_G2": 6.0
+  },
+  {
+   "trial": "lead_K10",
+   "cond": "lead",
+   "flag": 0,
+   "K_G1": 10.0,
+   "K_G2": 10.0
+  },
+  {
+   "trial": "lead_K15",
+   "cond": "lead",
+   "flag": 0,
+   "K_G1": 15.0,
+   "K_G2": 15.0
+  },
+  {
+   "trial": "lead_K20",
+   "cond": "lead",
+   "flag": 0,
+   "K_G1": 20.0,
+   "K_G2": 20.0
+  },
+  {
+   "trial": "release_BASE",
+   "cond": "release",
+   "flag": 0,
+   "K_G1": 3.0,
+   "K_G2": 3.0
+  },
+  {
+   "trial": "release_K3",
+   "cond": "release",
+   "flag": 0,
+   "K_G1": 3.0,
+   "K_G2": 3.0
+  },
+  {
+   "trial": "release_K6",
+   "cond": "release",
+   "flag": 0,
+   "K_G1": 6.0,
+   "K_G2": 6.0
+  },
+  {
+   "trial": "release_K10",
+   "cond": "release",
+   "flag": 0,
+   "K_G1": 10.0,
+   "K_G2": 10.0
+  },
+  {
+   "trial": "release_K15",
+   "cond": "release",
+   "flag": 0,
+   "K_G1": 15.0,
+   "K_G2": 15.0
+  },
+  {
+   "trial": "release_K20",
+   "cond": "release",
+   "flag": 0,
+   "K_G1": 20.0,
+   "K_G2": 20.0
+  }
+ ],
+ "estop": "",
+ "completed": true,
+ "loop_hz": 112.1
+}
