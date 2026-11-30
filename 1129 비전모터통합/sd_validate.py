@@ -616,7 +616,136 @@ def report_e6(folder):
                   dict(rows=rows, bandwidth_hz=bw))
 
 
-REPORTS = dict(e1_stability=report_e1, e2_stiffness=report_e2, e3_transparency=report_e3, e4_resistance=report_e4, e6_frequency=report_e6)
+# ═══════════════════════════════════════════════════════ E7 지각 역치
+E7_KEYS = {"Up": "flex", "f": "flex", "F": "flex", "Down": "ext", "e": "ext", "E": "ext", "n": "none", "N": "none", "0": "none"}
+
+
+def e7(args):
+    """가상 상대가 조금 움직였을 때 착용자가 느끼는가 (치료사가 환자의 2~3° 움직임을 느껴야 한다는 요구).
+    착용자는 눈을 가리고 소음을 듣고 힘을 뺀다. 화면과 키보드는 실험자만 본다.
+    한 시행: 무작위 대기 → 상대가 ramp 초에 걸쳐 정해진 각도만큼 움직임 → hold 초 유지 → 돌아옴 → 실험자가 '느꼈나요? 어느 쪽?' 을 묻고 답을 누른다.
+       ↑ 또는 F = 굽힘 쪽으로 느낌,  ↓ 또는 E = 펴는 쪽으로 느낌,  N 또는 0 = 못 느낌"""
+    import queue
+    import random
+    if args.deadband is not None:
+        sd.DEADBAND = args.deadband                       # 불감대를 바꿔서 해 볼 때 (기록의 constants 에 남는다)
+    ex = Exp("e7_perception", args)
+    keys = queue.Queue()
+    ex.run.rig.on_key = lambda k: keys.put(k)
+    full = ex.run.rig.fingers[ex.g].map.get("q_full_deg") or 150.0
+    answers = []
+    ex.meta["answers"], ex.meta["q_full_deg"] = answers, full
+
+    def protocol(ex):
+        r = ex.run
+        r.set_partner(f"clamp:{args.base}")
+        r.set_gains(K=args.K, B=args.tau * args.K)
+        order = [(sgn, deg) for deg in args.degs for sgn in (+1, -1) for _ in range(args.reps)]
+        random.shuffle(order)
+        r.spring(True)
+        r.msg = "착용자: 눈을 가리고 힘을 빼세요.  잠시 뒤 시작합니다"
+        if not r.wait(6.0):
+            return
+        for i, (sgn, deg) in enumerate(order):
+            name = f"t{i + 1:03d}_{'flex' if sgn > 0 else 'ext'}_{deg:g}"
+            r.label(trial=name, cond="flex" if sgn > 0 else "ext")
+            r.msg = f"[{i + 1}/{len(order)}]  대기 중 (착용자는 힘을 뺀 채로)"
+            if not r.wait(random.uniform(args.wait_min, args.wait_max)):
+                return
+            dq = sgn * deg / full
+            pt = r.partner
+            with r.rig.lock:
+                pt.rate, pt.goal = max(abs(dq) / args.ramp, 1e-6), args.base + dq
+            r.event("STIM_ON")
+            if not r.wait(args.ramp + args.hold):
+                return
+            with r.rig.lock:
+                pt.goal = args.base
+            r.event("STIM_OFF")
+            if not r.wait(args.ramp + 0.3):
+                return
+            while not keys.empty():
+                keys.get_nowait()
+            ans = None
+            if args.sim:                                    # 흐름 확인용: 힘 지령이 0.5 N 넘게 바뀔 만한 자극만 맞게 '느낌'
+                felt = args.K * max(0.0, abs(dq) - sd.DEADBAND) > 0.5
+                ans = ("flex" if sgn > 0 else "ext") if felt else "none"
+            t_end = time.perf_counter() + 60.0
+            while ans is None and time.perf_counter() < t_end:
+                r.msg = f"[{i + 1}/{len(order)}]  실험자: 답을 누르세요   ↑/F = 굽힘 쪽으로 느낌    ↓/E = 펴는 쪽으로 느낌    N/0 = 못 느낌"
+                if r.rig.estop or not r.rig.running:
+                    return
+                try:
+                    ans = E7_KEYS.get(keys.get(timeout=0.05))
+                except queue.Empty:
+                    pass
+            answers.append(dict(index=i + 1, trial=name, direction="flex" if sgn > 0 else "ext", deg=deg, dq=dq, answer=ans or ""))
+            ex.trials.append(dict(trial=name, cond="flex" if sgn > 0 else "ext", K=args.K, B=args.tau * args.K, flag=0))
+            r.label(trial="", cond="")
+    report_e7(ex.go(protocol, "E7 지각 역치  (화면·키보드는 실험자만)"))
+
+
+def thr75(x, p, level=0.75):
+    """감지율이 level 을 처음 넘는 변위 (이웃 두 점 사이 직선 보간). 넘지 않으면 nan."""
+    for i in range(1, len(x)):
+        if p[i] >= level > p[i - 1]:
+            return float(x[i - 1] + (level - p[i - 1]) * (x[i] - x[i - 1]) / (p[i] - p[i - 1]))
+    return float(x[0]) if len(x) and p[0] >= level else float("nan")
+
+
+def report_e7(folder):
+    d, meta, g = load(folder)
+    ans = pd.DataFrame(meta.get("answers") or [])
+    if ans.empty:
+        return write_summary(folder, "E7 지각 역치", [("결과", "(답 기록 없음)")], {})
+    # 자극 동안 결합력 지령이 얼마나 바뀌었나, 손가락이 실제로 움직였나
+    dF, dQ = [], []
+    for tr in ans["trial"]:
+        r = d[d["trial"] == tr]
+        on, off = r.index[r["event"] == "STIM_ON"], r.index[r["event"] == "STIM_OFF"]
+        if len(on) and len(off):
+            pre, hold = d.loc[on[0] - 30:on[0]], d.loc[off[0] - 60:off[0]]
+            dF.append(float(hold[f"{g}_F"].mean() - pre[f"{g}_F"].mean()))
+            dQ.append(float(hold[f"{g}_q"].mean() - pre[f"{g}_q"].mean()))
+        else:
+            dF.append(float("nan")); dQ.append(float("nan"))
+    ans["dF_cmd_N"], ans["dq_finger"] = dF, dQ
+    ans["felt"] = (ans["answer"].isin(["flex", "ext"])).astype(int)
+    ans["dir_correct"] = (ans["answer"] == ans["direction"]).astype(int)
+    ans.to_csv(os.path.join(folder, "e7_answers.csv"), index=False)
+    full = meta.get("q_full_deg") or float("nan")
+    rows = []
+    for (deg, dr), x in ans.groupby(["deg", "direction"]):
+        rows.append(dict(deg=deg, direction=dr, n=len(x), felt_rate=float(x["felt"].mean()), direction_correct_rate=float(x["dir_correct"].mean()),
+                         dF_cmd_abs_N=float(x["dF_cmd_N"].abs().mean()), finger_moved_deg=float(x["dq_finger"].abs().mean() * full)))
+    res = pd.DataFrame(rows).sort_values(["direction", "deg"])
+    pooled = ans.groupby("deg").agg(n=("felt", "count"), felt_rate=("felt", "mean"), direction_correct_rate=("dir_correct", "mean"),
+                                    dF_cmd_abs_N=("dF_cmd_N", lambda v: float(np.abs(v).mean()))).reset_index()
+    fa = float(pooled.loc[pooled["deg"] == 0, "felt_rate"].iloc[0]) if (pooled["deg"] == 0).any() else float("nan")
+    st = pooled[pooled["deg"] > 0].sort_values("deg")
+    thr = dict(pooled_felt=thr75(st["deg"].to_numpy(float), st["felt_rate"].to_numpy(float)),
+               pooled_direction_correct=thr75(st["deg"].to_numpy(float), st["direction_correct_rate"].to_numpy(float)))
+    for dr, x in res[res["deg"] > 0].groupby("direction"):
+        thr[f"{dr}_felt"] = thr75(x["deg"].to_numpy(float), x["felt_rate"].to_numpy(float))
+    fig, ax = plt.subplots(figsize=(5.4, 3.8))
+    for dr, x in res.groupby("direction"):
+        ax.plot(x["deg"], x["felt_rate"], "o-", label=f"{dr}: felt")
+    ax.plot(pooled["deg"], pooled["direction_correct_rate"], "k^--", ms=4, lw=1, label="pooled: felt with correct direction")
+    ax.axhline(0.75, color="k", ls=":", lw=1); ax.set_ylim(-0.03, 1.03)
+    ax.set_xlabel("partner displacement [deg of joint-angle sum]"); ax.set_ylabel("response rate"); ax.legend(fontsize=7)
+    ax.set_title(f"E7 (K={meta['args']['K']:g}, dead band {meta['constants']['DEADBAND']:g})")
+    fig.tight_layout(); fig.savefig(os.path.join(folder, "e7_perception.png"), dpi=130); plt.close(fig)
+    write_summary(folder, "E7 지각 역치", [("변위별 (두 방향 합침)", pooled.round(3)), ("방향·변위별", res.round(3)),
+                  ("75% 역치 [°]", "  ".join(f"{k}: {v:.2f}" for k, v in thr.items()) + f"\n\n자극이 없을 때(0°) '느꼈다'고 답한 비율: {fa:.2f}"),
+                  ("읽는 법", "felt_rate = 움직임을 느꼈다고 답한 비율, direction_correct_rate = 방향까지 맞힌 비율. 역치 = 그 비율이 75% 를 처음 넘는 변위 "
+                              "(nan = 시험한 범위에서 넘지 않음). 0° 에서 felt_rate 가 높으면 짐작으로 답한 것이므로 역치를 믿을 수 없다. "
+                              "dF_cmd_abs = 자극 동안 결합력 지령이 바뀐 크기 (불감대 때문에 작은 변위에서는 0 에 가깝다). "
+                              "finger_moved = 그동안 손가락이 실제로 움직인 각도 (비전).")],
+                  dict(rows=rows, threshold_deg=thr, false_alarm_rate=fa))
+
+
+REPORTS = dict(e1_stability=report_e1, e2_stiffness=report_e2, e3_transparency=report_e3, e4_resistance=report_e4, e6_frequency=report_e6,
+               e7_perception=report_e7)
 
 
 def cmd_report(args):
@@ -660,6 +789,14 @@ def main():
     p.add_argument("--mid", type=float, default=0.4); p.add_argument("--amp", type=float, default=0.2)
     p.add_argument("--cycles", type=int, default=6); p.add_argument("--min-time", type=float, default=6.0)
     p.set_defaults(fn=e6)
+    p = sub.add_parser("e7"); common(p)
+    p.add_argument("--K", type=float, default=20.0)
+    p.add_argument("--degs", type=float, nargs="+", default=[0, 1, 2, 3, 5, 8], help="상대가 움직이는 각도 [관절각 합, °]")
+    p.add_argument("--reps", type=int, default=8, help="각도·방향마다 시행 수 (기본 8 → 96회)")
+    p.add_argument("--base", type=float, default=0.3); p.add_argument("--ramp", type=float, default=0.3); p.add_argument("--hold", type=float, default=1.0)
+    p.add_argument("--wait-min", type=float, default=2.0); p.add_argument("--wait-max", type=float, default=5.0)
+    p.add_argument("--deadband", type=float, default=None, help="불감대를 이 값으로 바꿔서 실행 (기본: 제어기 값 0.02 그대로)")
+    p.set_defaults(fn=e7)
     p = sub.add_parser("report")
     p.add_argument("folder")
     p.set_defaults(fn=cmd_report)

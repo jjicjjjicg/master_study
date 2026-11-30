@@ -15,6 +15,10 @@ sd_results/
 sd_logs/
 run_logs/
 **/analysis/run_*/
+**/analysis/bend_def/
+sd_maps_*/
+sd_logs_*/
+sd_results_*/
 *.npz
 depth_*/
 

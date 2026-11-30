@@ -383,7 +383,13 @@ class VirtualPartner:
         """F_on_partner: 결합이 상대에게 주는 힘 (+ 굽힘) [N]"""
         self.t += dt
         if self.kind == "clamp":
-            self.qd = 0.0
+            goal = getattr(self, "goal", None)                  # (E7) 고정된 상대를 정해진 속도로 goal 까지 옮김. 없으면 그 자리
+            if goal is None or abs(goal - self.q) < 1e-6:
+                self.qd = 0.0
+            else:
+                stp = max(-self.rate * dt, min(self.rate * dt, goal - self.q))
+                self.q += stp
+                self.qd = stp / max(dt, 1e-4)
         elif self.kind == "sine":
             env = min(1.0, self.t / 2.0)
             w = 2 * math.pi * self.freq
