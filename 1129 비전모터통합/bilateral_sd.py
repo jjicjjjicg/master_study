@@ -617,6 +617,7 @@ def gui(rig, bars, title):
     cv.pack(fill="both", expand=True)
     root.bind("<space>", lambda e: rig.stop("사용자"))
     root.bind("<Escape>", lambda e: rig.stop("사용자"))
+    root.bind("<Key>", lambda e: getattr(rig, "on_key", lambda k: None)(e.keysym))     # 실험용 키 입력 (Space/Esc 는 위의 정지가 먼저)
     L, R = 150, W - 70
 
     def draw():
@@ -625,9 +626,10 @@ def gui(rig, bars, title):
         rows, info = out[0], out[1]
         ref = out[2] if len(out) > 2 else None
         cv.create_text(W / 2, 20, text=info, font=("맑은 고딕", 11, "bold"), fill="#c62828" if rig.estop else "#222")
-        if ref is not None:                                 # 따라갈 목표 (첫 막대 위의 검은 선)
+        if ref is not None:                                 # 따라갈 목표 (검은 선. 기본은 첫 막대, out[3] 이 있으면 그 줄)
             xr = L + (R - L) * max(0.0, min(1.0, ref))
-            cv.create_line(xr, 60 - 20, xr, 60 + 20, width=5, fill="#111")
+            yr = 60 + 46 * (out[3] if len(out) > 3 else 0)
+            cv.create_line(xr, yr - 20, xr, yr + 20, width=5, fill="#111")
         for i, (name, val, col, txt) in enumerate(rows):
             y = 60 + i * 46
             cv.create_text(75, y, text=name, font=("맑은 고딕", 10))
@@ -900,6 +902,7 @@ class SpringRun:
         self.msg = ""                       # 실험 안내 (창 맨 위)
         self.target = None                  # callable(t) → 사람이 따라갈 목표 굽힘 (창에 표시, 기록의 ref)
         self.target_t0 = 0.0
+        self.target_row = 0                 # 목표선을 그릴 막대 (두 사람일 때: 따라갈 사람의 줄)
         self.ref = float("nan")
         self.flag = 0
         self.monitors = []                  # fn(self, dt)  (run 단계에서만)
@@ -1044,9 +1047,10 @@ class SpringRun:
             rows.append((f"{g} 굽힘", f.est.q, "#1565c0", f"{f.est.q:.2f}" + ("" if f.est.ok else " !")))
         if self.partner:
             rows.append((f"상대({self.partner.kind})", self.partner.q, "#c62828", f"{self.partner.q:.2f}"))
-        f = rig.fingers[self.names[0]]
-        rows.append(("스프링 힘", abs(f.F) / max(F_MAX, 1e-6), "#2e7d32" if f.F >= 0 else "#ef6c00",
-                     f"{f.F:+.1f}N {'굽힘쪽' if f.F > 0 else ('폄쪽' if f.F < 0 else '')}"))
+        for g in (self.names if self.pair else self.names[:1]):
+            f = rig.fingers[g]
+            rows.append((f"{g} 힘" if self.pair else "스프링 힘", abs(f.F) / max(F_MAX, 1e-6), "#2e7d32" if f.F >= 0 else "#ef6c00",
+                         f"{f.F:+.1f}N {'굽힘쪽' if f.F > 0 else ('폄쪽' if f.F < 0 else '')}"))
         g0 = self.names[0]
         if rig.estop:
             info = "정지: " + rig.estop_msg
@@ -1059,7 +1063,7 @@ class SpringRun:
         bad = [rig.fingers[g].est.why for g in self.names if not rig.fingers[g].est.ok]
         if bad:
             info += f"   [비전 없음 → 힘 0: {bad[0]}]"
-        return rows, info, (self.ref if self.ref == self.ref else None)
+        return rows, info, (self.ref if self.ref == self.ref else None), self.target_row
 
     def start(self):
         self.thread = threading.Thread(target=lambda: self.rig.loop(self.step, self.log_row, self.header(), self.name, self.log_path), daemon=True)
