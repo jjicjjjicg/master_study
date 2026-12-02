@@ -144,7 +144,8 @@ class TaskExp(V.Exp):
                          args={k: v for k, v in vars(args).items() if k not in ("fn",)},
                          map={k: fg[self.g].map.get(k) for k in ("q_zero_deg", "q_full_deg", "date")},
                          maps={n: {k: fg[n].map.get(k) for k in ("q_zero_deg", "q_full_deg", "date")} for n in r.names},
-                         constants={k: getattr(sd, k) for k in ("PERIOD", "DEADBAND", "F_RATE", "T_TAKE", "T_PAYOUT", "VIS_FC", "F_HANDOVER", "V_AGON")})
+                         constants={k: getattr(sd, k) for k in ("PERIOD", "DEADBAND", "F_RATE", "T_TAKE", "T_PAYOUT", "VIS_FC", "F_HANDOVER", "V_AGON")},
+                         ctrl=dict(sd.CTRL))
         self.trials = []
         self.keys = queue.Queue()
         r.rig.on_key = lambda k: self.keys.put((r.rig_time(), k))
@@ -322,6 +323,7 @@ def main():
     p.add_argument("--window", type=float, default=2.0, help="집기 시작 뒤 이 시간 안에 누르면 감지로 봄 [s]")
     p.add_argument("--sim", action="store_true"); p.add_argument("--no-gui", action="store_true")
     p.add_argument("--out", default=os.path.join(HERE, "sd_results"))
+    sd.add_ctrl_opts(p)
     args = p.parse_args()
     run_task(args)
 

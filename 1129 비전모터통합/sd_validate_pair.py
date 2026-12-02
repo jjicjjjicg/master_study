@@ -45,6 +45,7 @@ LEVEL_KO = {"relax": "힘 빼기", "weak": "약하게 버티기", "strong": "세
 
 
 def common(p):
+    sd.add_ctrl_opts(p)
     p.add_argument("--pair", nargs=2, default=["G1:H1", "G2:H2"], metavar="GLOVE:HAND", help="첫째 = 환자 역할, 둘째 = 치료사 역할")
     p.add_argument("--finger", default="I", choices=("I", "M", "T"))
     p.add_argument("--sim", action="store_true")
@@ -77,7 +78,8 @@ class PairExp(V.Exp):
                          args={k: v for k, v in vars(args).items() if k not in ("fn",)},
                          map={k: fg[self.A].map.get(k) for k in ("q_zero_deg", "q_full_deg", "date")},
                          maps={g: {k: fg[g].map.get(k) for k in ("q_zero_deg", "q_full_deg", "date", "hyst_flex_deg", "hyst_ext_deg")} for g in self.run.names},
-                         constants={k: getattr(sd, k) for k in ("PERIOD", "DEADBAND", "F_RATE", "T_TAKE", "T_PAYOUT", "VIS_FC", "VIS_SLEW", "F_HANDOVER", "V_AGON")})
+                         constants={k: getattr(sd, k) for k in ("PERIOD", "DEADBAND", "F_RATE", "T_TAKE", "T_PAYOUT", "VIS_FC", "VIS_SLEW", "F_HANDOVER", "V_AGON")},
+                         ctrl=dict(sd.CTRL))
         self.trials = []
         self.keys = queue.Queue()
         self.run.rig.on_key = lambda k: self.keys.put((time.perf_counter(), k))

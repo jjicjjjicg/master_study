@@ -118,6 +118,54 @@ OVERSPEED = 4000.0      # deg/s
 ZERO_Q_MAX = 0.15       # 스풀 0점은 굽힘이 이보다 작을 때만 잡는다 (남은 굽힘은 지도로 보정)
 T_CAL = 0.8             # N    길이 지도 만들 때 양쪽 텐던에 거는 장력 (늘어짐만 감고 손가락은 거의 안 당김)
 
+# ---------------------------------------------------------------------------------------------------------------
+# (2026-12-02 추가, 옵션) 폄이 '뚝뚝' 끊기는 문제 대책. 기본은 모두 꺼짐 → 지금까지와 똑같이 동작한다.
+# 근거 (11/30 P1 기록 log.csv):
+#   · 굽혀 둔 동안 FLEX 는 '감기' 상태로 T_TAKE 0.9 N 을 계속 낸다 (팽팽하면 T_TAUT 로 낮춘다는 주석과 달리 T_TAUT 를 안 씀).
+#     펴기 시작하면 비전이 알아챌 때까지 이 0.9 N 을 이겨야 하고, 알아채면 한 틱에 0.9 → 0 N (G1 39번, G2 56번 모두).
+#   · 스프링이 EXT 를 당기는데 손가락이 멈춰 있으면 FLEX 풀기 지령이 정확히 0 (G2 95%, G1 56% 시간) →
+#     손가락은 텐던이 풀리길, 텐던은 손가락이 움직이길 기다리다가 한 번에 풀림 (G1 K15: 0.3 s 멈춤 → 0.08 s 에 q 0.83→0.46).
+# 옵션
+#   --taut-hold        감기 상태에서 스풀이 STALL_S 넘게 멈춰 있으면(팽팽) T_TAKE → T_TAUT 로 천천히(TAUT_RATE) 낮춤
+#   --soft-switch S    감기 → 풀기로 바뀔 때 감던 힘을 S 초에 걸쳐 0 으로 (한 틱에 떨어뜨리지 않음)
+#   --pay-assist N     스프링이 반대쪽 텐던을 당기는 동안(give way), 멈춰 있어도 풀기 지령을 최소 −N 으로 (스풀 마찰만큼 미리 비켜 줌).
+#                      스풀이 돌기 시작하는 힘(0.6~0.9 N)보다 작게 → 혼자서는 거의 안 풀리고 손가락이 당기면 바로 풀림
+#   --fol-db-flex D    FLEX 풀기 불감대 [deg] (기본 FOL_DB 30°). FLEX 는 덜 늘어나서 30° 지연이 0.4~1 N 저항이 됨
+#   --enc-switch V     감기 상태인데 스풀이 V deg/s 넘게 끌려 나가면(손가락이 당김) 비전을 기다리지 않고 바로 풀기로 (ENC_LOCK_S 유지)
+#   --ctrl-v2          위 다섯 개를 권장값으로 한 번에 켬 (--taut-hold --soft-switch 0.1 --pay-assist 0.5 --fol-db-flex 10 --enc-switch 80)
+# 지도(길이 지도)의 계단 모양은 여기서 다루지 않음.
+CTRL = dict(taut_hold=False, soft_switch=0.0, pay_assist=0.0, fol_db_flex=None, enc_switch=0.0)
+CTRL_V2 = dict(taut_hold=True, soft_switch=0.1, pay_assist=0.5, fol_db_flex=10.0, enc_switch=80.0)
+TAUT_RATE = 3.0         # N/s  --taut-hold: 팽팽할 때 감는 힘을 낮추는 속도
+ENC_LOCK_S = 0.15       # s    --enc-switch: 엔코더로 풀기로 바꾼 뒤 이 시간은 비전 방향으로 되돌리지 않음
+
+
+def add_ctrl_opts(p):
+    """폄 끊김 대책 옵션을 argparse 에 추가 (bilateral_sd, sd_validate, sd_validate_pair, sd_task 공통)."""
+    g = p.add_argument_group("제어 옵션 (2026-12-02, 기본 꺼짐)")
+    g.add_argument("--ctrl-v2", action="store_true", help="아래 다섯 옵션을 권장값으로 모두 켬")
+    g.add_argument("--taut-hold", action="store_true", help="팽팽한 감기 텐던의 힘을 T_TAKE 0.9 → T_TAUT 0.3 N")
+    g.add_argument("--soft-switch", type=float, default=None, metavar="S", help="감기→풀기 전환 때 감던 힘을 S 초에 걸쳐 0 으로")
+    g.add_argument("--pay-assist", type=float, default=None, metavar="N", help="give way 중 풀기 지령 최소 −N [N]")
+    g.add_argument("--fol-db-flex", type=float, default=None, metavar="DEG", help="FLEX 풀기 불감대 [deg] (기본 30)")
+    g.add_argument("--enc-switch", type=float, default=None, metavar="V", help="스풀이 V deg/s 넘게 끌려 나가면 바로 풀기로")
+
+
+def apply_ctrl_opts(args):
+    """args 의 옵션을 CTRL 에 반영 (옵션이 없는 parser 에서 온 args 면 그대로 기본값)."""
+    CTRL.update(taut_hold=False, soft_switch=0.0, pay_assist=0.0, fol_db_flex=None, enc_switch=0.0)
+    if getattr(args, "ctrl_v2", False):
+        CTRL.update(CTRL_V2)
+    if getattr(args, "taut_hold", False):
+        CTRL["taut_hold"] = True
+    for k in ("soft_switch", "pay_assist", "fol_db_flex", "enc_switch"):
+        v = getattr(args, k, None)
+        if v is not None:
+            CTRL[k] = v
+    if CTRL != dict(taut_hold=False, soft_switch=0.0, pay_assist=0.0, fol_db_flex=None, enc_switch=0.0):
+        print("[제어 옵션]", ", ".join(f"{k}={v}" for k, v in CTRL.items()))
+    return dict(CTRL)
+
 
 def load_hw():
     """기존 제어 코드의 하드웨어 계층 (채널 배선, AO 전류 지령, 엔코더 읽기, 램프·전류 상한)."""
@@ -228,6 +276,10 @@ class Finger:
         self.taut = {id(self.flex): None, id(self.ext): None}    # 팽팽하다고 본 순간의 오차 (None = 아님)
         self.mode = {id(self.flex): "pay", id(self.ext): "pay"}  # pay = 풀려야 하는 방향, take = 감겨야 하는 방향
         self.vdes = {id(self.flex): 0.0, id(self.ext): 0.0}
+        self.u_take = {id(self.flex): T_TAKE, id(self.ext): T_TAKE}  # (옵션) 감기 힘 (--taut-hold 에서 천천히 낮춤)
+        self.sw_t = {id(self.flex): 9.0, id(self.ext): 9.0}          # (옵션) 풀기로 바뀐 뒤 지난 시간
+        self.u_last = {id(self.flex): 0.0, id(self.ext): 0.0}        # (옵션) 풀기로 바뀌기 직전의 감기 지령
+        self.enc_lock = {id(self.flex): 0.0, id(self.ext): 0.0}      # (옵션) --enc-switch 유지 시간
         self.fa_lim = {id(self.flex): F_HANDOVER, id(self.ext): F_HANDOVER}
         self.pdeg = {id(self.flex): None, id(self.ext): None}
         self.cmd = [0.0, 0.0]
@@ -257,10 +309,16 @@ class Finger:
         """스풀 각도를 손가락 굽힘에 맞는 길이로 따라가게 하는 힘 [N]. +는 감기, −는 풀기.  lo/hi = 그 굽힘에서의 길이 범위."""
         k = id(m)
         v_map = dlo_dq * qd                                   # 손가락이 움직일 때 이 텐던이 가야 하는 속도
+        was = self.mode[k]
+        self.enc_lock[k] = max(0.0, self.enc_lock[k] - dt)
         if give_way or v_map < -DIR_V:                        # 스프링이 반대쪽 텐던을 당기는 중이면 이쪽은 항상 비켜 줌
             self.mode[k] = "pay"
-        elif v_map > DIR_V:
+        elif v_map > DIR_V and self.enc_lock[k] <= 0.0:
             self.mode[k] = "take"
+        # (옵션 --enc-switch) 감기 중인데 스풀이 끌려 나감 = 손가락이 반대로 움직이기 시작 → 비전보다 먼저 풀기로
+        if CTRL["enc_switch"] and self.mode[k] == "take" and m.vel < -CTRL["enc_switch"]:
+            self.mode[k] = "pay"
+            self.enc_lock[k] = ENC_LOCK_S
         pay = self.mode[k] == "pay"
         if not pay:
             # 감는 방향: 약한 일정한 힘. 스풀이 거의 안 돌면 팽팽한 것 (기록·확인용 표시)
@@ -272,16 +330,36 @@ class Finger:
                 self.stall[k] = 0.0
             self.taut[k] = (hi - m.deg) if self.stall[k] >= 0.3 else None
             u = T_TAKE * max(0.0, min(1.0, 1.0 - (m.vel - V_TAKE) / V_TAKE))
+            if CTRL["taut_hold"]:                             # (옵션) 팽팽하면 T_TAUT 까지 천천히 낮춤, 다시 돌면 바로 T_TAKE
+                if self.stall[k] >= STALL_S:
+                    self.u_take[k] = max(T_TAUT, self.u_take[k] - TAUT_RATE * dt)
+                else:
+                    self.u_take[k] = T_TAKE
+                u = min(u, self.u_take[k])
+            self.u_last[k], self.sw_t[k] = u, 9.0
             return u, tgt
+        if was == "take":                                     # 방금 풀기로 바뀜
+            self.sw_t[k] = 0.0
+        self.sw_t[k] += dt
+        u, tgt = self._pay(m, lo, dlo_dq, qd, dt, give_way)
+        if CTRL["soft_switch"] > 0 and self.sw_t[k] < CTRL["soft_switch"]:     # (옵션) 감던 힘을 천천히 놓음
+            u = max(u, self.u_last[k] * (1.0 - self.sw_t[k] / CTRL["soft_switch"]))
+        return u, tgt
+
+    def _pay(self, m, lo, dlo_dq, qd, dt, give_way):
+        """풀어 주는 방향의 지령 (follower 의 뒷부분)."""
+        k = id(m)
+        v_map = dlo_dq * qd
+        db = CTRL["fol_db_flex"] if (CTRL["fol_db_flex"] is not None and m is self.flex) else FOL_DB
         # 풀어 주는 방향: 가장 덜 감긴 길이보다 SLACK_DEG 더 풀린 곳을 속도 제어로 따라감
         self.stall[k], self.taut[k] = 0.0, None
         tgt = lo - SLACK_DEG
         err = tgt - m.deg                                     # + → 더 감아야 함 (장력 지령 +가 각도 +)
         v_ff = v_map
-        if abs(err) <= FOL_DB:
+        if abs(err) <= db:                                    # db = FOL_DB (옵션 --fol-db-flex 면 FLEX 만 그 값)
             v_raw = v_ff
         else:
-            v_raw = v_ff + max(-V_PAY_LIMIT, min(V_MAX, KV_POS_PAY * (err - math.copysign(FOL_DB, err))))
+            v_raw = v_ff + max(-V_PAY_LIMIT, min(V_MAX, KV_POS_PAY * (err - math.copysign(db, err))))
         # 2026-11-29 07:40 E1(release): 이미 목표보다 350° 더 풀려 있는데도 손가락 속도 항(v_ff)이 커서 계속 풀었다 →
         # 굽혔다 펼 때마다 FLEX 가 230° 씩 더 풀려 나가 범위 밖(-503°)으로 정지. 목표보다 더 풀려 있으면 더 풀지 않는다.
         # (여기서 되감지는 않는다: 되감는 힘이 스프링 힘과 맞서 두 텐던이 같이 당기게 된다. 늘어진 분은 힘을 넘겨받을 때 감긴다)
@@ -291,10 +369,12 @@ class Finger:
             v_raw = max(-V_PAY_LIMIT, min(0.0, v_raw))
         self.vdes[k] += min(1.0, dt / V_SMOOTH) * (v_raw - self.vdes[k])
         v_des = self.vdes[k]
+        # (옵션 --pay-assist) 스프링이 반대쪽을 당기는 중이고 아직 너무 풀려 있지 않으면, 멈춰 있어도 마찰만큼 미리 비켜 줌
+        assist = -CTRL["pay_assist"] if (CTRL["pay_assist"] > 0 and give_way and err <= FOL_DB) else 0.0
         if abs(v_des) < 30.0 and abs(m.vel) < 40.0:
-            return 0.0, tgt
+            return assist, tgt
         u = KV * (v_des - m.vel) + FRIC_FF * math.tanh(v_des / 150.0)
-        return max(-T_PAYOUT, min(0.0, u)), tgt
+        return max(-T_PAYOUT, min(assist, u)), tgt
 
     def control(self, F_des, dt, vision_ok):
         """F_des: 원하는 스프링-댐퍼 힘 (+ 굽힘). 모터 목표 장력을 정한다."""
@@ -490,6 +570,7 @@ class Rig:
         fingers: 한 번에 다룰 손가락들 (예: ["T", "I", "M"]). 없으면 args.finger 하나 (지금까지의 동작).
         손가락이 여럿이면 rig.fingers 의 이름은 '장갑_손가락' (예: G1_I) 이 된다."""
         self.args, self.sim = args, bool(args.sim)
+        apply_ctrl_opts(args)                           # (2026-12-02) 폄 끊김 대책 옵션 (기본 꺼짐)
         self.finger_ids = list(fingers) if fingers else [args.finger]
         self.multi = len(self.finger_ids) > 1
         self.hw = load_hw()
@@ -1163,6 +1244,7 @@ def main():
     c.set_defaults(fn=cmd_calib)
     r = sub.add_parser("run", help="스프링-댐퍼 실행")
     common(r)
+    add_ctrl_opts(r)
     r.add_argument("--partner", default="clamp:0.3", help="가상 상대: clamp:<굽힘> | spring:<강성>:<쉬는 자세> | sine:<가운데>:<진폭>:<Hz> | free")
     r.add_argument("--pair", nargs=2, default=None, metavar="GLOVE:HAND", help="실제 두 사람: 예) --pair G1:H1 G2:H2")
     r.add_argument("--K", type=float, default=8.0, help="스프링 [N / 굽힘 1.0]")

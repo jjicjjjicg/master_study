@@ -44,6 +44,7 @@ plt.rcParams.update({"font.size": 9, "axes.grid": True, "grid.alpha": 0.3})
 
 # ═══════════════════════════════════════════════════════ 실행 틀
 def common(p):
+    sd.add_ctrl_opts(p)
     p.add_argument("--glove", default="G2", choices=("G1", "G2"))
     p.add_argument("--finger", default="I", choices=("I", "M", "T"))
     p.add_argument("--hand", default="H1")
@@ -70,7 +71,8 @@ class Exp:
         self.meta = dict(experiment=name, start=time.strftime("%Y-%m-%d %H:%M:%S"), sim=bool(args.sim),
                          args={k: v for k, v in vars(args).items() if k not in ("fn",)},
                          map={k: self.run.rig.fingers[self.g].map.get(k) for k in ("q_zero_deg", "q_full_deg", "date", "hyst_flex_deg", "hyst_ext_deg")},
-                         constants={k: getattr(sd, k) for k in ("PERIOD", "DEADBAND", "F_RATE", "T_FOLLOW", "T_PAYOUT", "T_TAUT", "VIS_FC", "VIS_SLEW", "LEAD_S")})
+                         constants={k: getattr(sd, k) for k in ("PERIOD", "DEADBAND", "F_RATE", "T_FOLLOW", "T_PAYOUT", "T_TAUT", "VIS_FC", "VIS_SLEW", "LEAD_S")},
+                         ctrl=dict(sd.CTRL))
         self.trials = []
 
     def trial(self, name, cond, msg, seconds, K=None, B=None, spring=True, target=None, monitor=None):
