@@ -244,6 +244,8 @@ def main():
     ap.add_argument("--depth-every", type=int, default=1, help="depth 는 N 프레임마다 하나만 저장 (기본 1 = 전부)")
     ap.add_argument("--threads", action="store_true",
                     help="카메라 분석을 별도 프로세스가 아니라 이 프로그램 안의 스레드로 (예전 방식, 느림. 문제 확인용)")
+    ap.add_argument("--fit", action="store_true",
+                    help="뼈대 피팅(hand_fit.py, 2026-12-03 시험판): 등록한 손 뼈대를 모든 카메라 검출에 직접 맞춰 각도를 냄. 실제 카메라로는 아직 안 돌려 봄")
     ap.add_argument("--no-lock", action="store_true",
                     help="O(편 손)에서 마커 순서·치수를 등록해 잠그는 기능을 끔 (2026-12-03 추가 기능. 끄면 12-02 v2 와 같음)")
     ap.add_argument("--smooth", type=float, default=0.4, help="3D 떨림 줄이기 (1=끔, 작을수록 부드럽고 늦음)")
@@ -379,6 +381,18 @@ def main():
         to_disp = lambda X: X
         up, fwd = np.array([0, -1.0, 0]), np.array([0, 0, 1.0])
     models = [HandModel(h["name"], smooth=args.smooth, hold=args.hold3d) for h in hands]
+    fitter = None
+    if args.fit:
+        if back_cols and len(back_cols) == len(hands):
+            import hand_fit
+            fitter = hand_fit.MultiFit([h["name"] for h in hands], back_cols)
+            print("뼈대 피팅 켬 (--fit): O 로 등록한 뒤부터 적용")
+        elif back_marker and len(hands) == 1:
+            import hand_fit
+            fitter = hand_fit.MultiFit([hands[0]["name"]], [args.back_color])
+            print("뼈대 피팅 켬 (--fit): O 로 등록한 뒤부터 적용")
+        else:
+            print("--fit 는 손등 마커가 있어야 함 (한 손: --back-color red, 두 손: --back-colors red green) → 끔")
     views = [View3D(up, fwd) for _ in hands]
     last_center = [(None, 0.0) for _ in hands]
 
@@ -494,10 +508,14 @@ def main():
         allowed = None
         if anchors and any(a is not None for a in anchors):
             # 손등 마커를 모르는 손은 '닿을 수 있음' 으로 둠 (한 손 손등만 보여도: 그 손에서 먼 점은 다른 손)
-            if p is not None:
-                da = [0.0 if a is None else float(np.linalg.norm(p - a)) for a in anchors]
-            else:
+            # (2026-12-03) 손등에서의 거리는 '광선'으로 잰다. 한 카메라의 depth 는 작은 마커를 지나쳐 책상·배경을 읽는 일이 잦아서
+            # (녹화 rec_20261203_194301: 옆 카메라 관측의 8~15% 가 그 때문에 버려지거나 다른 손으로 갔다) depth 점으로 재면 안 됨.
+            if o is not None and d is not None:
                 da = [0.0 if a is None else float(np.linalg.norm((a - o) - np.dot(a - o, d) * d)) for a in anchors]
+            else:
+                da = [0.0 if a is None else float(np.linalg.norm(p - a)) for a in anchors]
+            if p is not None and all(a is None or float(np.linalg.norm(p - a)) > args.reach for a in anchors):
+                p = None                                      # depth 점이 어느 손에서도 멀다 = 틀린 depth → 아래 판단도 광선으로
             allowed = [x <= args.reach for x in da]
             if sum(allowed) == 0:
                 return None
@@ -574,6 +592,9 @@ def main():
                 for o in L:
                     i = 0 if len(hands) == 1 else hand_of(o["p"], o["o"], o["d"], centers, clouds, anchors)
                     if i is not None:
+                        if (o["p"] is not None and anchors and anchors[i] is not None
+                                and float(np.linalg.norm(o["p"] - anchors[i])) > args.reach):
+                            o["p"] = None                     # (2026-12-03) 그 손에서 먼 depth 점 = 배경을 읽은 것 → 광선만 씀
                         per[i][k].append(o)
             for p, hh in cband:
                 i = 0 if len(hands) == 1 else (hh if hh is not None else hand_of(p, centers=centers))
@@ -597,6 +618,19 @@ def main():
                 say(f"{hands[i]['name']}: flexion sign corrected -> press O (open hand) again")
             if m.center is not None and any(fused.values()):
                 last_center[i] = (m.center.copy(), now)
+        if fitter is not None:
+            # (2026-12-03, --fit) 뼈대 피팅: 등록(O)한 손은 뼈대를 모든 카메라의 검출에 직접 맞춘 결과로 각도·화면 뼈대를 바꿔 넣는다.
+            # 맞춤이 실패한 동안(ok = False)에는 위에서 구한 예전 방식 값을 그대로 둔다. m.pts(예전 방식의 점)는 건드리지 않는다.
+            fitter.step({c.serial: obs.get(c.serial, ({}, []))[0] for c in cams}, now, models)
+            for m, hf in zip(models, fitter.hands):
+                if not (hf.ready and hf.ok):
+                    continue
+                for f in FINGERS:
+                    k = f["key"]
+                    m.angles[k] = list(hf.deg(k))
+                    m.est[k] = list(hf.est(k))
+                    m.vis[k] = hf.points(k)
+                m.vis_ref = hf.t.copy()
 
     # ---- 기준 자세 / 각도 표시
     def rel_angles(hname, fk, angs):
@@ -956,6 +990,8 @@ def main():
                     for h, m in zip(hands, models):
                         res = m.reg_finish()
                         notlk += [f"{h['name']} {FINGER_SHORT[k_]}" for k_, ok_ in res.items() if not ok_]
+                    if fitter is not None:
+                        print("skeleton fit registered:", [fitter.register(i_, m_) for i_, m_ in enumerate(models)])
                     print("marker order lock:", "all fingers locked" if not notlk else "NOT locked -> " + ", ".join(notlk)
                           + "  (open the hand flat, all markers + back marker visible, press O again)")
                     st["lock_msg"] = notlk

@@ -55,7 +55,10 @@ ANAT_NEG_MIN = -35.0                     # deg  검지·중지 PIP/DIP 의 부�
 ANAT_W_ANG = 2.0                         # 벌점/deg
 ANAT_SWITCH = 40.0                       # 지금 순서의 해부학 벌점 − '직전 위치 없이 고른 순서' 의 벌점이 이보다 크고
 ANAT_SWITCH_N = 3                        # 이 프레임 연속이면 순서를 바꿈
-SIGN_VOTES = 10                          # 굽힘 방향 확정에 필요한 증거 수 (검지/중지 PIP 를 0.5초쯤 굽히면 충분)      # 굽힘 축(검지 MCP→중지 MCP) 둘레 부호 있는 각을 쓰는 손가락 (엄지는 축이 달라 크기만)
+TMPL_ASSIGN = True                       # (2026-12-03) 등록(O)한 손가락은 등록 치수로 마커를 배정 (_assign_tmpl). False = 예전 order_chain
+TMPL_THUMB = False                       # 엄지에도 적용할지. 엄지는 마커 3개·마디 길이가 비슷해 치수만으로는 구분이 약하다:
+#                                          가짜 손에서 맞는 비율 98% → 90% 로 나빠지고, 실제 녹화 두 개에서는 차이가 없어서 끔 (예전 order_chain 사용)
+SIGN_VOTES = 10                        # 굽힘 방향 확정에 필요한 증거 수 (검지/중지 PIP 를 0.5초쯤 굽히면 충분)      # 굽힘 축(검지 MCP→중지 MCP) 둘레 부호 있는 각을 쓰는 손가락 (엄지는 축이 달라 크기만)
 
 
 # 3차원 벡터 전용 빠른 계산 (np.cross / np.linalg.norm / np.isfinite 는 작은 벡터에서 호출 비용이 수십 배)
@@ -521,6 +524,68 @@ class HandModel:
     def locked(self, k):
         return k in self.tmpl
 
+    def _assign_tmpl(self, k, P, pen, prev, anat, miss_pen=35.0, w_prev=0.3):
+        """(2026-12-03) 등록한 손가락의 마커 배정. 반환 idx (n,) 손끝→뿌리 칸마다 P 의 번호 또는 -1.
+        order_chain 은 후보가 n 개 이상이면 반드시 n 개를 다 써서, 틀린 점이 하나만 섞여도(한 카메라 depth 가 책상을 읽은 점 등)
+        사슬 전체가 '말이 안 됨'으로 버려졌다 (녹화 rec_20261203_194301 37초: 삼각측량된 DIP·PIP·MCP 3개가 있는데도 전부 버림).
+        여기서는 칸을 비워 둘 수 있다: 등록한 마디 길이·손등~MCP 거리에 맞는 점만 칸에 넣고, 안 맞는 점은 안 쓴다.
+          비용 = 점 벌점 + 빈 칸 벌점 + 마디 길이 어긋남 + 손등 거리 어긋남 + 직전 위치와의 거리×w_prev(최대 40 mm) + 관절 꺾임 벌점"""
+        t = self.tmpl[k]
+        n, m = len(t["seglen"]) + 1, len(P)
+        sl = [float(x) for x in t["seglen"]]
+        hinge = k in HINGE_FINGERS
+        ref = self.ref if (self.ref is not None and self.ref_miss <= self.hold) else None
+        tol = ANAT_PALM_TOL if hinge else 15.0
+        D = _norm(np.asarray(P)[:, None, :] - np.asarray(P)[None, :, :], axis=2).tolist() if m else []
+        dref = [float(_norm(p - ref)) for p in P] if ref is not None else None
+        dprev = None
+        if prev is not None:
+            dprev = [[min(40.0, float(_norm(P[i] - prev[j]))) if np.isfinite(prev[j]).all() else None for j in range(n)] for i in range(m)]
+        Pl = list(P)
+        tab = _anat_tables(Pl, anat) if (anat and m) else None
+        best = [n * miss_pen + 1e-6, [-1] * n]
+
+        def rec(j, cur, used, cost, last):
+            """j: 채울 칸 (뿌리 n-1 부터 손끝 0 으로). last: 가장 최근에 채운 칸 번호 (없으면 None)"""
+            if cost >= best[0]:
+                return
+            if j < 0:
+                if any(i >= 0 for i in cur):
+                    c = cost + (anat_cost(Pl, cur, anat, tab) if tab is not None else 0.0)
+                    if c < best[0]:
+                        best[0], best[1] = c, list(cur)
+                return
+            for i in range(m):
+                if i in used:
+                    continue
+                c = cost + pen[i]
+                if dprev is not None and dprev[i][j] is not None:
+                    c += w_prev * dprev[i][j]
+                if j == n - 1 and dref is not None:
+                    e = abs(dref[i] - t["palm_d"])
+                    if e > tol + 14.0:
+                        continue
+                    c += ANAT_W_PALM * max(0.0, e - tol)
+                if last is not None:
+                    L = D[i][cur[last]]
+                    if last == j + 1:                         # 이웃 칸: 마디 길이 (굽히면 15~30% 늘어남)
+                        s = sl[j]
+                        if L < s - 10.0 or L > 1.6 * s + 8.0:
+                            continue
+                        c += 3.0 * max(0.0, s - L - 4.0) + 1.0 * max(0.0, L - 1.4 * s - 4.0)
+                    else:                                     # 사이에 빈 칸: 그 사이 마디 길이의 합보다 멀 수 없음
+                        if L < 8.0 or L > 1.4 * sum(sl[j:last]) + 6.0:
+                            continue
+                cur[j] = i
+                used.add(i)
+                rec(j - 1, cur, used, c, j)
+                used.discard(i)
+                cur[j] = -1
+            rec(j - 1, cur, used, cost + miss_pen, last)      # 이 칸을 비워 둠
+
+        rec(n - 1, [-1] * n, set(), 0.0, None)
+        return np.array(best[1])
+
     def _tmpl_cost(self, k, P, perm):
         """등록한 치수와 안 맞는 정도 (mm 눈금). perm = 손끝→뿌리 순서의 P 번호. 굽히면 마커 사이가 늘어나므로 늘어나는 쪽은 넉넉히."""
         t = self.tmpl.get(k)
@@ -608,7 +673,16 @@ class HandModel:
             return
         stereo_both = self.src["index"][-1] == "stereo" and self.src["middle"][-1] == "stereo"
         v = M[-1] - I[-1]
-        if _norm(v) >= 8.0 and (stereo_both or self.axis_raw is None):
+        if self.tmpl.get("_palm"):
+            # (2026-12-03) 편 손에서 MCP 간격을 등록한 뒤: 두 MCP 가 이번 프레임에 실제로 보였고 간격이 등록값 ±3 mm 면 (삼각측량이 아니어도) 씀.
+            # 축이 많이 틀어져 있을수록 빨리 따라간다. 녹화 rec_20261203_192442: 예전 방식은 손목을 돌리면 축이 수 초~20초 동안
+            # 25~85° (최대 140°) 뒤처져서 굽힘각이 손목 회전만으로 바뀌었다 (두 MCP 가 다 삼각측량인 프레임이 65% 뿐이라 그동안 축이 멈춤).
+            seen = all(self.miss[k][-1] == 0 and self.src[k][-1] not in ("hold", "est") for k in ("index", "middle"))
+            if seen and abs(float(_norm(v)) - self.palm["im"]) <= 3.0:
+                v = unit(v)
+                a = min(0.6, max(0.08, angle_deg(self.axis_raw, v) / 30.0)) if self.axis_raw is not None else 1.0
+                self.axis_raw = v if (self.axis_raw is None or float(np.dot(self.axis_raw, v)) < -0.5) else unit((1 - a) * self.axis_raw + a * v)
+        elif _norm(v) >= 8.0 and (stereo_both or self.axis_raw is None):
             # 관절 축은 손 전체가 돌 때만 천천히 바뀜 → 두 MCP 가 다 삼각측량일 때만, 강하게 평활 (MCP 간격 19mm 라 잡음에 민감)
             v = unit(v)
             self.axis_raw = v if self.axis_raw is None else unit(0.95 * self.axis_raw + 0.05 * v)
@@ -978,10 +1052,17 @@ class HandModel:
                         palm_d=self.palm.get(k) if self._palm_ready(k) else None,
                         axis=self.axis if (hinge and self.sign_ready) else None, hinge=hinge)
             Pobs = [np.asarray(o["p"], float) for o in obs]
-            idx = order_chain(Pobs, n, prev, orient, pen=pen, seglen=sl, anat=anat)
+            use_tmpl = k in self.tmpl and TMPL_ASSIGN and (k in HINGE_FINGERS or TMPL_THUMB)
+            if use_tmpl:
+                if len(Pobs) > n + 3:                             # 후보가 너무 많으면 믿을 만한 것부터 n+3 개만
+                    keep = sorted(range(len(Pobs)), key=lambda i: pen[i])[:n + 3]
+                    obs, pen, Pobs = [obs[i] for i in keep], [pen[i] for i in keep], [Pobs[i] for i in keep]
+                idx = self._assign_tmpl(k, Pobs, pen, prev, anat)
+            else:
+                idx = order_chain(Pobs, n, prev, orient, pen=pen, seglen=sl, anat=anat)
             switched = False
             # (v2) 꼬인 순서에서 빠져나오기: 마커가 다 보이는데, 직전 위치에 끌려 고른 순서가 해부학적으로 훨씬 나쁘면
-            if prev is not None and len(Pobs) >= n and (idx >= 0).all():
+            if not use_tmpl and prev is not None and len(Pobs) >= n and (idx >= 0).all():
                 alt = order_chain(Pobs, n, None, orient, pen=pen, seglen=sl, anat=anat)
                 if (alt >= 0).all() and not np.array_equal(alt, idx):
                     tab = _anat_tables(Pobs, anat)
