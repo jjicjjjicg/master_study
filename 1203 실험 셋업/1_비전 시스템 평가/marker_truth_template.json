@@ -1,0 +1,13 @@
+{
+ "_how": "편 손에서 이웃 마커 '중심 사이' 거리를 자(버니어)로 재서 mm 로 적고, 이 파일을 marker_truth.json 으로 저장. 안 잰 칸은 null. back = 손등 마커.",
+ "H1": {
+  "thumb":  {"TIP-IP": null, "IP-MCP": null, "MCP-back": null},
+  "index":  {"TIP-DIP": null, "DIP-PIP": null, "PIP-MCP": null, "MCP-back": null},
+  "middle": {"TIP-DIP": null, "DIP-PIP": null, "PIP-MCP": null, "MCP-back": null}
+ },
+ "H2": {
+  "thumb":  {"TIP-IP": null, "IP-MCP": null, "MCP-back": null},
+  "index":  {"TIP-DIP": null, "DIP-PIP": null, "PIP-MCP": null, "MCP-back": null},
+  "middle": {"TIP-DIP": null, "DIP-PIP": null, "PIP-MCP": null, "MCP-back": null}
+ }
+}

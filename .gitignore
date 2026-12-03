@@ -32,3 +32,6 @@ depth_*/
 paper_figures/
 논문정리_*.md
 발표자료/
+
+# 1203 experiment setup: measurement results (kept local)
+1203*/**/결과/
