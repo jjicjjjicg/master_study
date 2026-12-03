@@ -435,7 +435,106 @@ class HandModel:
         self.name, self.fingers, self.smooth, self.hold = name, fingers, smooth, hold
         self.max_rate, self.max_speed, self.tau = 400.0, 600.0, 0.05   # 출력: 각도 deg/s, 점 mm/s, 평활 시정수 s
         self.seg, self.back_max, self.hold_angle = seg, back_max, hold_angle
+        # (2026-12-03) 편 손(O)에서 등록한 순서·치수. reset() (T 키)으로는 지워지지 않고 reg_clear() (X 키)로만 지움.
+        self.tmpl, self.reg_buf, self.reg_fixed = {}, None, 0
         self.reset()
+
+    # ------------------------------------------------------------------ (2026-12-03) 편 손에서 순서·치수 등록 → 잠금
+    # 편 손은 순서가 가장 확실한 자세다: 손등 마커에서 먼 순서 = 손끝 → 뿌리, 그리고 그 순서가 '가장 짧게 잇는 순서'와 같다.
+    # 두 단서가 일치하는 프레임만 모아 (a) 마디 길이 (b) 손등~MCP 거리 를 등록하고, 그 뒤로는
+    #   · 이 치수를 다시 학습하지 않는다 (꼬인 상태에서 틀린 치수를 배우는 일이 없어짐)
+    #   · 순서를 고를 때/꼬임에서 빠져나올 때 이 치수와 맞는지를 같이 본다
+    #   · 손등 마커 거리만으로 손가락을 뒤집는 검사(_check_direction)는 끈다 (엄지를 접으면 오작동)
+    def reg_start(self):
+        self.reg_buf = {f["key"]: [] for f in self.fingers}
+        self.reg_buf["_im"] = []
+
+    def _canonical(self, P):
+        """편 손에서의 순서 (손끝→뿌리) = 손등 마커에서 먼 순서. '가장 짧게 잇는 순서'와 다르면 None (자세가 애매함)."""
+        d = [float(_norm(p - self.ref)) for p in P]
+        order = sorted(range(len(P)), key=lambda i: -d[i])
+        Q = np.array([P[i] for i in order])
+        best = min(itertools.permutations(range(len(P))), key=lambda pm: _chain_len(np.array([P[i] for i in pm])))
+        if list(best) != order and list(best)[::-1] != order:
+            return None
+        L = _norm(np.diff(Q, axis=0), axis=1)
+        if L.min() < self.seg[0] or L.max() > self.seg[1]:
+            return None
+        return order
+
+    def reg_sample(self):
+        """O 를 누르고 가만히 있는 동안 매 프레임 호출 (update 뒤). 마커가 전부 실제로 보인 손가락만 표본으로."""
+        if self.reg_buf is None or self.ref is None or self.ref_miss > 0:
+            return
+        roots = {}
+        for f in self.fingers:
+            k = f["key"]
+            P = self.pts[k]
+            if not np.isfinite(P).all() or self.miss[k].max() > 0 or any(s in ("hold", "est", "-") for s in self.src[k]):
+                continue
+            order = self._canonical(P)
+            if order is None:
+                continue
+            Q = P[order]
+            self.reg_buf[k].append(dict(seglen=_norm(np.diff(Q, axis=0), axis=1), palm_d=float(_norm(Q[-1] - self.ref)),
+                                        same=order == list(range(len(P)))))
+            roots[k] = Q[-1]
+        if all(k in roots for k in HINGE_FINGERS):
+            self.reg_buf["_im"].append(float(_norm(roots[HINGE_FINGERS[0]] - roots[HINGE_FINGERS[1]])))
+
+    def reg_finish(self, min_n=8):
+        """등록 끝. 반환 {손가락: True/False}. 등록된 손가락은 지금 들고 있는 순서도 편 손 순서로 맞춘다."""
+        buf, self.reg_buf = self.reg_buf, None
+        out = {}
+        if buf is None:
+            return out
+        for f in self.fingers:
+            k = f["key"]
+            S = buf[k]
+            out[k] = len(S) >= min_n
+            if not out[k]:
+                continue
+            self.tmpl[k] = dict(seglen=np.median(np.array([s["seglen"] for s in S]), axis=0), palm_d=float(np.median([s["palm_d"] for s in S])), n=len(S))
+            self.seglen[k], self.seg_n[k] = self.tmpl[k]["seglen"].copy(), 1000
+            if sum(not s["same"] for s in S) > len(S) / 2 and self.ref is not None and np.isfinite(self.pts[k]).all():
+                order = self._canonical(self.pts[k])              # 지금까지 들고 있던 순서가 틀려 있었음 → 바로잡음
+                if order is not None and order != list(range(len(order))):
+                    self.pts[k] = self.pts[k][order].copy()
+                    self.vis[k] = self.vis[k][order].copy()
+                    self.src[k] = [self.src[k][i] for i in order]
+                    self.miss[k] = self.miss[k][order].copy()
+                    self.reg_fixed += 1
+            self.flip[k] = 0
+            self.reorder[k] = 0
+        if all(k in self.tmpl for k in HINGE_FINGERS) and len(buf["_im"]) >= min_n:
+            self.palm = {k: self.tmpl[k]["palm_d"] for k in HINGE_FINGERS}
+            self.palm["im"] = float(np.median(buf["_im"]))
+            self.palm_n, self.tmpl["_palm"] = 1000, dict(self.palm)
+        return out
+
+    def reg_clear(self):
+        self.tmpl, self.reg_buf = {}, None
+        self.palm, self.palm_n, self.palm_buf = {}, 0, []     # 잠금 풀기: 손바닥 치수는 처음부터 다시 학습
+        for f in self.fingers:
+            self.seg_n[f["key"]] = min(self.seg_n[f["key"]], 10)
+
+    def locked(self, k):
+        return k in self.tmpl
+
+    def _tmpl_cost(self, k, P, perm):
+        """등록한 치수와 안 맞는 정도 (mm 눈금). perm = 손끝→뿌리 순서의 P 번호. 굽히면 마커 사이가 늘어나므로 늘어나는 쪽은 넉넉히."""
+        t = self.tmpl.get(k)
+        if t is None or any(i < 0 for i in perm):
+            return 0.0
+        c = 0.0
+        for j in range(len(perm) - 1):
+            L = float(_norm(P[perm[j]] - P[perm[j + 1]]))
+            s = float(t["seglen"][j])
+            c += 3.0 * max(0.0, s - L - 4.0) + 1.0 * max(0.0, L - 1.4 * s - 4.0)
+        if self.ref is not None and self.ref_miss <= self.hold:
+            tol = ANAT_PALM_TOL if k in HINGE_FINGERS else 15.0     # 엄지 뿌리는 움직이는 관절이라 넉넉히
+            c += ANAT_W_PALM * max(0.0, abs(float(_norm(P[perm[-1]] - self.ref)) - t["palm_d"]) - tol)
+        return c
 
     def reset(self):
         self.pts = {f["key"]: np.full((f["n"], 3), np.nan) for f in self.fingers}
@@ -464,6 +563,11 @@ class HandModel:
         self.a_out = {f["key"]: [float("nan")] * (f["n"] - 1) for f in self.fingers}
         self.vis = {f["key"]: np.full((f["n"], 3), np.nan) for f in self.fingers}     # 화면용 (연속적으로 움직이는) 점
         self.vis_ref = None
+        for k, t in self.tmpl.items():                                    # 등록한 치수는 reset 뒤에도 그대로 씀
+            if k == "_palm":
+                self.palm, self.palm_n = dict(t), 1000
+            else:
+                self.seglen[k], self.seg_n[k] = t["seglen"].copy(), 1000
 
     def _filt(self, old, new):
         if old is None or not finite(old):
@@ -571,7 +675,7 @@ class HandModel:
           - 손등 마커와 검지·중지 마커 4개가 전부 이번 프레임에 삼각측량으로 보이고
           - 두 손가락 모두 방향이 확인된 (마디 길이 학습됨 + 뿌리 마디가 가장 긺) 프레임만 모아서
           - 최근 90개의 중앙값을 씀 (초기 실수는 밀려나서 사라짐)"""
-        if self.ref is None or self.ref_miss > 0:
+        if self.ref is None or self.ref_miss > 0 or self.tmpl.get("_palm"):     # 편 손에서 등록했으면 다시 배우지 않음
             return
         ks = [f["key"] for f in self.fingers if f["key"] in HINGE_FINGERS]
         if len(ks) != 2:
@@ -748,7 +852,7 @@ class HandModel:
 
     def _learn_seg(self, k, obs, idx):
         """마커가 다 보이고 (삼각측량 점이 대부분) 직전과 잘 이어진 프레임에서 마디 길이를 천천히 학습"""
-        if (idx < 0).any():
+        if (idx < 0).any() or k in self.tmpl:                 # 편 손에서 등록한 손가락은 다시 배우지 않음
             return
         Q = np.array([obs[i]["p"] for i in idx])
         if sum(obs[i]["src"] == "stereo" for i in idx) < len(idx) - 1:
@@ -769,6 +873,8 @@ class HandModel:
         self.seg_n[k] += 1
 
     def _check_direction(self, k, margin=20.0, frames=10):
+        if k in self.tmpl:                                    # 등록한 손가락: 손등 거리만으로 뒤집지 않음 (꼬임은 update 의 치수 비교가 잡음)
+            return
         sl = self.seglen[k]
         long_finger = sl is not None and len(sl) >= 3 and self.seg_n[k] >= 10
         if not long_finger:
@@ -880,6 +986,7 @@ class HandModel:
                 if (alt >= 0).all() and not np.array_equal(alt, idx):
                     tab = _anat_tables(Pobs, anat)
                     gap = anat_cost(Pobs, list(idx), anat, tab) - anat_cost(Pobs, list(alt), anat, tab)
+                    gap += self._tmpl_cost(k, Pobs, list(idx)) - self._tmpl_cost(k, Pobs, list(alt))   # (등록했으면) 등록 치수와의 차이도 같이
                     self.reorder[k] = self.reorder[k] + 1 if gap > ANAT_SWITCH else 0
                     if self.reorder[k] >= ANAT_SWITCH_N:
                         idx, switched = alt, True

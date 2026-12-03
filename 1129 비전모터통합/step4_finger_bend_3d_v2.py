@@ -86,6 +86,7 @@ SPARE = 0                 # 2D 후보 여유 개수 (색마다). 0 = 마커 개�
 ROM_SEC = 2.0
 ANGLE_DEF = "signed-knuckle-axis-v2"   # 각도 정의 버전 (바뀌면 옛 O/K 기준은 자동으로 안 씀)
 FINGER_SHORT = dict(thumb="Th", index="In", middle="Mi")
+MARK_LAB = {f["color"]: [j[0] for j in f["joints"]] + ["T"] for f in FINGERS}      # 색 → 마커 이름 첫 글자 (뿌리→손끝)
 BG = (24, 24, 24)
 
 
@@ -243,6 +244,8 @@ def main():
     ap.add_argument("--depth-every", type=int, default=1, help="depth 는 N 프레임마다 하나만 저장 (기본 1 = 전부)")
     ap.add_argument("--threads", action="store_true",
                     help="카메라 분석을 별도 프로세스가 아니라 이 프로그램 안의 스레드로 (예전 방식, 느림. 문제 확인용)")
+    ap.add_argument("--no-lock", action="store_true",
+                    help="O(편 손)에서 마커 순서·치수를 등록해 잠그는 기능을 끔 (2026-12-03 추가 기능. 끄면 12-02 v2 와 같음)")
     ap.add_argument("--smooth", type=float, default=0.4, help="3D 떨림 줄이기 (1=끔, 작을수록 부드럽고 늦음)")
     args = ap.parse_args()
     W, H = map(int, args.res.lower().split("x"))
@@ -744,6 +747,9 @@ def main():
                                  (255, 255, 255), lw + 2, cv2.LINE_AA)
                         cv2.line(img, (int(a[0] * sc), int(a[1] * sc)), (int(b[0] * sc), int(b[1] * sc)),
                                  DRAW.get(colk, (200, 200, 200)), lw, cv2.LINE_AA)
+                for nm, a in zip(MARK_LAB.get(colk, ()), uv):                # 마커 이름 (M P D T / 엄지 M I T): 실제 영상과 맞는지 확인용
+                    if a:
+                        put(img, nm, (int(a[0] * sc) + 6, int(a[1] * sc) + 14), tf * 0.7, (255, 255, 255), 1)
                 if uv and uv[-1]:
                     lab_at = lab_at or uv[-1]
             if lab_at:
@@ -778,7 +784,9 @@ def main():
             c_now = np.mean(allp, axis=0)
             v.c = c_now if v.c is None else 0.9 * v.c + 0.1 * c_now
         ro = "  ".join(f"{FINGER_SHORT[k_]}{n_}" for k_, n_ in m.reorder_count.items() if n_)
-        put(img, f"{hands[i]['name']}  3D" + (f"   reorder {ro}" if ro else ""), (x0 + 8, y0 + int(24 * tf / 0.6)), tf, (255, 255, 255), 2 if tf > 0.7 else 1)
+        lk = " ".join(FINGER_SHORT[f_["key"]] for f_ in FINGERS if m.locked(f_["key"]))
+        put(img, f"{hands[i]['name']}  3D" + (f"   LOCK {lk}" if lk else "   (not locked: open hand + O)") + (f"   reorder {ro}" if ro else ""),
+            (x0 + 8, y0 + int(24 * tf / 0.6)), tf, (120, 255, 120) if lk else (255, 255, 255), 2 if tf > 0.7 else 1)
         if v.c is None:
             put(img, "no markers yet", (x0 + 8, y0 + h // 2), tf, (170, 170, 170))
             return
@@ -821,6 +829,7 @@ def main():
                 held = m.src[f["key"]][f["n"] - 1 - j] in ("hold", "est")   # 안 보여서 추정 중인 마커 → 회색 테두리
                 cv2.circle(img, pr(p), lw + 3, (255, 255, 255) if not held else (120, 120, 120), -1, cv2.LINE_AA)
                 cv2.circle(img, pr(p), lw + 1, DRAW[f["color"]], -1, cv2.LINE_AA)
+                put(img, (f["joints"] + ["TIP"])[j], (pr(p)[0] + 8, pr(p)[1] + 12), tf * 0.6, (170, 200, 170), 1)   # 마커 이름 (뿌리→손끝)
                 if j < len(rel) and np.isfinite(rel[j]):
                     est_ = m.est[f["key"]][j] if j < len(m.est[f["key"]]) else False
                     put(img, f"{rel[j]:.0f}" + ("*" if est_ else ""), (pr(p)[0] + 8, pr(p)[1] - 6), tf * 0.75,
@@ -938,7 +947,18 @@ def main():
         # 기준 자세 기록 중
         if cap is not None:
             cap["buf"].append({h["name"]: {k: list(m.angles[k]) for k in m.angles} for h, m in zip(hands, models)})
+            if cap["kind"] == "open" and not args.no_lock:           # (2026-12-03) 편 손에서 마커 순서·치수 등록
+                for m in models:
+                    m.reg_sample()
             if time.time() - cap["t0"] >= ROM_SEC:
+                if cap["kind"] == "open" and not args.no_lock:
+                    notlk = []
+                    for h, m in zip(hands, models):
+                        res = m.reg_finish()
+                        notlk += [f"{h['name']} {FINGER_SHORT[k_]}" for k_, ok_ in res.items() if not ok_]
+                    print("marker order lock:", "all fingers locked" if not notlk else "NOT locked -> " + ", ".join(notlk)
+                          + "  (open the hand flat, all markers + back marker visible, press O again)")
+                    st["lock_msg"] = notlk
                 bad_fingers = []
                 for h in hands:
                     hn = h["name"]
@@ -961,8 +981,11 @@ def main():
                 ROM_PATH.write_text(json.dumps(rom, indent=2, ensure_ascii=False), encoding="utf-8")
                 if bad_fingers:
                     say(f"{cap['kind']} NOT saved for {', '.join(bad_fingers)}: marker looks wrong, check the markers and press again")
+                elif cap["kind"] == "open" and st.get("lock_msg"):
+                    say(f"open saved, but marker order NOT locked for {', '.join(st['lock_msg'])}: show all markers and press O again")
                 else:
-                    say(f"{cap['kind']} saved ({len(cap['buf'])} frames) -> {ROM_PATH.name}")
+                    say(f"{cap['kind']} saved ({len(cap['buf'])} frames) -> {ROM_PATH.name}"
+                        + ("   marker order LOCKED" if cap["kind"] == "open" and not args.no_lock else ""))
                 cap = None
         with io_lock:                                      # 녹화 시작/정지(메인 스레드)와 겹치지 않게
             if rec is not None:
@@ -1106,9 +1129,14 @@ def main():
             if ch in ("o", "k") and not all(m.sign_ready for m in models):
                 say("wait: bend index & middle fingers once (finding flexion direction), then open hand + O")
             elif ch in ("o", "k"):
+                if ch == "o" and not args.no_lock:
+                    for m in models:
+                        m.reg_start()
                 cap = dict(kind="open" if ch == "o" else "fist", t0=time.time(), buf=[])
                 say(f"{cap['kind']} pose: hold still for {ROM_SEC:.0f}s")
             elif ch == "x":
+                for m in models:
+                    m.reg_clear()
                 rom.clear()
                 if ROM_PATH.is_file():
                     ROM_PATH.unlink()
