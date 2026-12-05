@@ -627,6 +627,8 @@ class HandModel:
             for i in range(m):
                 if i in used:
                     continue
+                if band is not None and j != n - 2 and BAND_ENFORCE and self.band_on and band[i] >= BAND_THR:
+                    continue                                   # 띠가 확실히 보인 점은 PIP 칸에만 (다른 칸에는 못 들어감)
                 c = cost + pen[i]
                 if band is not None and j != n - 2 and BAND_ENFORCE and self.band_on and band[i] > BAND_LO:
                     # 검은 띠가 보인 점은 PIP 칸(뿌리에서 둘째)에만. 점수가 애매하면(BAND_LO~BAND_THR+) 벌점도 작게
@@ -785,6 +787,8 @@ class HandModel:
         사슬을 되돌아가지 않는(반대쪽 이웃과 멀어지는) 점을 그 칸에 넣음. 바뀔 게 없을 때까지 반복."""
         n = len(idx)
         sl = self.seglen[k] if self.seg_n[k] >= 10 else None
+        band_rule = self.band_on and BAND_ENFORCE and k in self.tmpl
+        jb = n - 2 if k in HINGE_FINGERS else n - 1               # 띠 마커 칸 (검지·중지 = PIP, 엄지 = MCP)
         changed = True
         while changed:
             changed = False
@@ -802,6 +806,8 @@ class HandModel:
                     A = obs[idx[nb]]["p"]
                     lo, hi = (sl[si] - 6.0, sl[si] * 1.4 + 4.0) if sl is not None else (12.0, 65.0)
                     for q in free:
+                        if band_rule and j != jb and float(obs[q].get("band", 0.0)) >= BAND_THR:
+                            continue                            # 띠가 보인 점은 띠 마커 칸에만
                         L = float(_norm(obs[q]["p"] - A))
                         if not (lo <= L <= hi):
                             continue
@@ -935,7 +941,7 @@ class HandModel:
             return False                                        # 엄지 뿌리(CMC)는 움직이는 관절이라 손바닥 거리 검사 안 함
         return abs(float(_norm(p - self.ref)) - self.palm[k]) > tol
 
-    def _chain_from_rays(self, k, free, idx, stretch=1.08):
+    def _chain_from_rays(self, k, free, idx, stretch=1.08, slots=None):
         """한 카메라만 본 마커를 손가락 모양으로 복원 (depth 없이).
         이웃 관절(뿌리 쪽) 위치 A 를 알고 마디 길이 L 을 알면, 그 마커는 '그 카메라 광선' 위에서 A 로부터 L 떨어진 점.
         뿌리(MCP) 쪽에서 손끝 쪽으로 차례로 채움. 교점이 둘이면: 관절각이 사람 손으로 가능한 쪽 + 직전 자세와 이어지는 쪽.
@@ -945,7 +951,7 @@ class HandModel:
         if sl is None or self.seg_n[k] < 10 or not free:
             return
         for j in range(n - 2, -1, -1):                          # PIP → ... → 손끝
-            if idx[j] != -1 or not free:
+            if idx[j] != -1 or not free or (slots is not None and j not in slots):
                 continue
             A = self.pts[k][j + 1]
             known = idx[j + 1] != -1 or (finite(A) and self.miss[k][j + 1] <= self.hold)
@@ -1133,6 +1139,14 @@ class HandModel:
                 prev[self.miss[k] > self.hold] = np.nan
                 if np.isfinite(prev).all(1).sum() < 2:
                     prev = None
+            # (2026-12-05) 띠 마커는 손가락마다 하나뿐이다 → 띠 점수가 가장 높은 점 하나만 '띠'로 본다.
+            # 굽힌 손가락의 민무늬 마커가 그늘 때문에 띠처럼 보이는 일이 있는데(검지에서 띠 판정의 약 14%), 그런 점까지 PIP 로 몰지 않게.
+            band_top = 0.0
+            if self.band_on and obs:
+                bsc = [float(o.get("band", 0.0)) for o in obs]
+                ib = int(np.argmax(bsc))
+                band_top = bsc[ib]
+                obs = [o if (i == ib or bsc[i] < BAND_LO) else dict(o, band=0.0) for i, o in enumerate(obs)]
             pen = [0.0 if o["src"] == "stereo" else (30.0 if o.get("weak") else 10.0) for o in obs]
             sl = self.seglen[k] if self.seg_n[k] >= 10 else None
             # (v2) 해부학 조건: 손등 마커(최근에 본 것), 손등~MCP 학습 거리, 굽힘 축(검지·중지, 부호가 정해진 뒤)
@@ -1160,6 +1174,10 @@ class HandModel:
                     idx = np.array(rest + [root])
                     switched = True
                     self.reorder_count[k] += 1
+            if self.band_on and BAND_ENFORCE and k in self.tmpl and k not in HINGE_FINGERS:
+                for j in range(n - 1):                            # 엄지: 띠가 보인 점이 MCP 가 아닌 칸에 남아 있으면 그 칸을 비움
+                    if idx[j] >= 0 and float(obs[idx[j]].get("band", 0.0)) >= BAND_THR:
+                        idx[j] = -1
             # (v2) 꼬인 순서에서 빠져나오기: 마커가 다 보이는데, 직전 위치에 끌려 고른 순서가 해부학적으로 훨씬 나쁘면
             if not use_tmpl and prev is not None and len(Pobs) >= n and (idx >= 0).all():
                 alt = order_chain(Pobs, n, None, orient, pen=pen, seglen=sl, anat=anat)
@@ -1233,6 +1251,18 @@ class HandModel:
             if self.ref is not None and self.ref_miss <= self.hold and k in self.tmpl:      # 이 손가락이 닿을 수 없는 곳을 지나는 광선은 안 씀
                 lim_ = self._reach(k)
                 free = [r_ for r_ in free if ray_dist(self.ref, r_["o"], r_["d"]) <= lim_]
+            # (2026-12-05) 띠가 보인 광선은 띠 마커 칸(검지·중지 = PIP, 엄지 = MCP)에만 쓴다.
+            # 지금까지는 '한 카메라로만 본 마커'를 칸에 채울 때 띠를 안 봐서, 띠 마커가 손끝(TIP) 칸에 들어가는 일이 있었다.
+            jb = n - 2 if k in HINGE_FINGERS else n - 1
+            band_rays = []
+            if self.band_on and BAND_ENFORCE and k in self.tmpl and free:
+                rb = [float(r_.get("band", 0.0)) for r_ in free]
+                ir = int(np.argmax(rb))
+                if band_top >= BAND_THR or rb[ir] < BAND_THR:   # 띠 마커는 이미 점으로 잡혔거나, 광선 중에는 띠가 없음
+                    band_rays = []
+                else:                                           # 광선 중 띠 점수가 가장 높은 것 하나만 띠 광선
+                    band_rays = [free[ir]]
+                    free = [r_ for i_, r_ in enumerate(free) if i_ != ir]
             # 1) MCP: 손바닥 치수 + 광선  2) 나머지: 마디 길이 + 광선 (뿌리에서 손끝으로)  3) 그래도 남으면 직전 위치를 광선에 투영
             if idx[n - 1] < 0 and free and self._palm_ready(k):
                 pr = self._palm_ray(k, free)
@@ -1242,33 +1272,36 @@ class HandModel:
                     self.pts[k][n - 1] = self._filt(self.pts[k][n - 1], X)
                     self.src[k][n - 1], self.miss[k][n - 1] = "palm", 0
                     idx[n - 1] = -2
+            if band_rays and jb < n - 1:
+                self._chain_from_rays(k, band_rays, idx, slots=(jb,))      # 띠 광선으로 PIP 칸 먼저
             self._chain_from_rays(k, free, idx)
             for j in range(n):
-                if idx[j] != -1 or not free:
+                fl = band_rays if (j == jb and band_rays) else free      # 띠 마커 칸은 띠 광선으로, 나머지 칸은 띠 없는 광선으로
+                if idx[j] != -1 or not fl:
                     continue
                 if j == n - 1 and self._palm_ready(k):           # MCP: 손바닥 치수 + 광선 (잃어버렸어도 다시 찾음)
-                    pr = self._palm_ray(k, free)
+                    pr = self._palm_ray(k, fl)
                     if pr is not None and self._mcp_jump(k, pr[0]):
                         pr = None
                     if pr is not None:
                         X, qi = pr
-                        free.pop(qi)
+                        fl.pop(qi)
                         self.pts[k][j] = self._filt(self.pts[k][j], X)
                         self.src[k][j], self.miss[k][j] = "palm", 0
                         idx[j] = -2
                     continue                                    # 손바닥 치수가 있으면 MCP 는 이 방법으로만 (직전 위치 투영은 드리프트)
                 if not finite(old[j]) or not fresh[j]:
                     continue
-                dists = [ray_dist(old[j], r_["o"], r_["d"]) for r_ in free]
+                dists = [ray_dist(old[j], r_["o"], r_["d"]) for r_ in fl]
                 q = int(np.argmin(dists))
                 if dists[q] <= 15.0:
-                    w = old[j] - free[q]["o"]
-                    X = free[q]["o"] + np.dot(w, free[q]["d"]) * free[q]["d"]
+                    w = old[j] - fl[q]["o"]
+                    X = fl[q]["o"] + np.dot(w, fl[q]["d"]) * fl[q]["d"]
                     src = "ray"                                 # (광선 위 depth 를 쓰는 것도 시험했지만 실제 녹화에서 더 나빠서 안 씀)
                     trial = [X if i == j else (self.pts[k][i] if idx[i] >= 0 else None) for i in range(n)]
                     if self._seg_bad(k, j, trial) or (j == n - 1 and self._palm_bad(k, X)):
                         continue
-                    free.pop(q)
+                    fl.pop(q)
                     self.pts[k][j] = self._filt(self.pts[k][j], X)
                     self.src[k][j], self.miss[k][j] = src, 0
                     idx[j] = -2                                   # 채움 표시 (아래 '안 보임' 처리에서 제외)

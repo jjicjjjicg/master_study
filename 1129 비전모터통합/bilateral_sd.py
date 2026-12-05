@@ -112,6 +112,8 @@ LEAD_S = 0.04           # s    follower 목표를 손가락 속도만큼 앞당�
 VIS_MAX_AGE = 0.15      # s    이보다 오래된 비전 값은 안 씀
 VIS_LOST_S = 0.3        # s    이만큼 비전이 없으면 스프링 힘을 내림
 VIS_LATENCY = 0.03      # s    카메라 노출·전송 지연 추정
+VIS_MEDIAN = 5          # 개   굽힘 값의 중앙값 필터 길이 (--vis-median). 5 → 2표본 지연(47회/초면 43 ms), 3 → 1표본(21 ms).
+#                              튄 값이 연달아 2개 오면 3으로는 못 거른다 → 비전이 깨끗할 때(띠·재보정 뒤)만 3 으로
 VIS_FC = 6.0            # Hz   굽힘 저역 필터 차단 주파수
 VIS_SLEW = 5.0          # /s   굽힘 변화율 상한 (튄 값 제한. 손가락 최고 속도보다 큼)
 OVERSPEED = 4000.0      # deg/s
@@ -149,11 +151,17 @@ def add_ctrl_opts(p):
     g.add_argument("--pay-assist", type=float, default=None, metavar="N", help="give way 중 풀기 지령 최소 −N [N]")
     g.add_argument("--fol-db-flex", type=float, default=None, metavar="DEG", help="FLEX 풀기 불감대 [deg] (기본 30)")
     g.add_argument("--enc-switch", type=float, default=None, metavar="V", help="스풀이 V deg/s 넘게 끌려 나가면 바로 풀기로")
+    g.add_argument("--vis-median", type=int, default=None, metavar="N", choices=(1, 3, 5),
+                   help="비전 굽힘 값의 중앙값 필터 길이 (기본 5). 3 이면 지연이 약 20 ms 줄지만 연달아 튄 값에 약함")
 
 
 def apply_ctrl_opts(args):
     """args 의 옵션을 CTRL 에 반영 (옵션이 없는 parser 에서 온 args 면 그대로 기본값)."""
     CTRL.update(taut_hold=False, soft_switch=0.0, pay_assist=0.0, fol_db_flex=None, enc_switch=0.0)
+    global VIS_MEDIAN
+    if getattr(args, "vis_median", None):
+        VIS_MEDIAN = int(args.vis_median)
+        print(f"[비전] 중앙값 필터 길이 {VIS_MEDIAN}")
     if getattr(args, "ctrl_v2", False):
         CTRL.update(CTRL_V2)
     if getattr(args, "taut_hold", False):
@@ -222,7 +230,7 @@ class BendEstimator:
                 self.seq = seq
                 self.raw_deg = deg
                 self.buf.append(deg / self.q_full)
-                del self.buf[:-5]
+                del self.buf[:-VIS_MEDIAN]
                 x = statistics.median(self.buf)
                 if self.qf is None:
                     self.qf, self.qd = x, 0.0
