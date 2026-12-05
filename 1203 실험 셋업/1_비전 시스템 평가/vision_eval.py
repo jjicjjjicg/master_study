@@ -186,7 +186,7 @@ def load_bend(rec):
     d = pd.read_csv(os.path.join(rec, "bend.csv"), encoding="utf-8-sig", low_memory=False)
     hands = [c[:-len("_back_x")] for c in d.columns if c.endswith("_back_x")]
     for c in d.columns:
-        if not c.endswith("_src") and c != "frame":
+        if not c.endswith("_src") and not c.endswith("_band") and c != "frame":
             d[c] = pd.to_numeric(d[c], errors="coerce")
     return d, hands
 
@@ -620,6 +620,23 @@ def report(name):
                                  angle_jumps=x["angle_jumps"].sum(), reorders=x["reorders"].sum()))).reset_index() if len(base) else pd.DataFrame()
     lines += ["## 가림(occlusion)·유효 비율 (녹화 전체)", "", ek.md_table(occ.round(3)), "",
               "valid = 모든 관절각이 실제 마커에서 나온 비율, est = 가려져 추정한 관절이 있던 비율, no_angle = 각도 없음, stereo = 두 카메라로 잡힌 마커 비율.", ""]
+    # 검은 띠(PIP 표시, 비전을 --band 또는 --band-check 로 켠 녹화): 띠가 보인 마커가 어느 칸으로 들어갔나
+    brow = []
+    for h in hands:
+        for fk in ("thumb", "index", "middle"):
+            c = f"{h}_{fk}_band"
+            if c in d.columns:
+                s = d[c].fillna("").astype(str)
+                seen = s[s != ""]
+                if len(seen):
+                    vc = seen.value_counts()
+                    want = "MCP" if fk == "thumb" else "PIP"          # 띠를 그린 마커: 엄지 = MCP, 검지·중지 = PIP
+                    brow.append(dict(hand=h, finger=fk, band_marker=want, frames_with_band=int(len(seen)), band_seen_share=float(len(seen) / len(d)),
+                                     in_place_share=float(vc.get(want, 0) / len(seen)), **{f"on_{k}": int(vc.get(k, 0)) for k in ("MCP", "PIP", "IP", "DIP", "TIP")}))
+    if brow:
+        lines += ["## 검은 띠 (PIP 표시)", "", ek.md_table(pd.DataFrame(brow).round(3)), "",
+                  "band_seen_share = 띠가 보인 프레임 비율. in_place_share = 띠가 보인 마커가 제자리(band_marker 칸)에 들어간 비율. "
+                  "비전을 `--band-check` 로 켰다면 이 값이 '순서가 맞은 비율'이고(띠를 순서에 안 씀), `--band` 로 켰다면 띠로 바로잡은 뒤의 값이라 100% 에 가까워야 한다.", ""]
     fn = dict(static=an_static, rotate=an_rotate, dynamic=an_dynamic, twohand=an_twohand, repeat=an_repeat).get(test)
     try:
         blocks = an_angle(d, hands, segs, proto, outdir) if test == "angle" else (fn(d, hands, segs, base, outdir) if fn else [])

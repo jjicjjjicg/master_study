@@ -224,6 +224,39 @@ def shape_metrics(lab_crop, i):
     return circ, efill, max(w, h) / max(1, min(w, h)), 2 * rad
 
 
+BAND_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+
+_ERODE3 = np.ones((3, 3), np.uint8)
+
+
+def band_score(raw, sel, V):
+    """마커 덩어리 안에서 '어두운 픽셀'이 차지하는 비율 (0~1). 검은 띠를 두른 마커(PIP 표시)를 가려내는 데 씀.
+    raw: 틈을 메우기 전 색 마스크(덩어리의 bbox, 지금은 안 씀), sel: 이 덩어리(틈을 메운 것)에 속하는 픽셀, V: 같은 자리의 밝기.
+    덩어리의 볼록 껍질을 한 픽셀 깎은 영역에서, 밝기가 그 영역의 밝은 쪽(90% 값)의 60% 에 못 미치는 픽셀의 비율.
+    띠는 옆에서 보면 줄무늬(색이 끊김), 위에서 보면 동심원(색은 이어지지만 어두움)으로 보인다 → 색이 아니라 밝기로 잰다.
+    2026-12-05 정지 영상: 민무늬 0~0.12, 띠 마커 0.19~0.49. 배경(검은 장갑)이 섞이지 않게 덩어리 자신의 영역만 본다."""
+    pts = np.argwhere(sel)[:, ::-1].astype(np.int32)
+    if len(pts) < 12:
+        return 0.0
+    hm = np.zeros(sel.shape, np.uint8)
+    cv2.fillConvexPoly(hm, cv2.convexHull(pts), 1)
+    er = cv2.erode(hm, _ERODE3)
+    reg = er > 0 if int(er.sum()) >= 12 else hm > 0
+    v = V[reg].astype(np.float32)
+    dark = reg & (V < 0.6 * float(np.percentile(v, 90)))
+    nd = int(dark.sum())
+    if nd == 0:
+        return 0.0
+    frac = nd / float(reg.sum())
+    # 그늘과 구분: 옆에서 본 민무늬 마커는 아래쪽 반이 그늘이라 어두운 픽셀이 한쪽에 몰린다 (정지 영상에서 0.2 넘게 나옴).
+    # 띠는 가운데를 가로지르거나(줄무늬) 가운데를 둘러싸므로(동심원) 어두운 픽셀의 무게중심이 마커 중심 근처에 있다.
+    ys, xs = np.nonzero(reg)
+    yd, xd = np.nonzero(dark)
+    off = math.hypot(float(xd.mean() - xs.mean()), float(yd.mean() - ys.mean())) / max(math.sqrt(len(xs) / math.pi), 1.0)
+    return round(frac * max(0.0, min(1.0, 1.0 - (off - 0.2) / 0.3)), 3)
+
+
 def shape_ok(met, circ_min, aspect_max=1.6, efill_min=0.55):
     circ, efill, aspect, diam = met
     if aspect > aspect_max or efill < efill_min:
@@ -293,6 +326,11 @@ def analyze(cam, it, rngs, on, cfg, tracks):
                 sub, ox, oy = mc[ty:ty + th_, tx:tx + tw_], bx + tx, by + ty
             else:
                 sub = mc[:1, :1]
+        sub_raw = sub
+        if cfg.get("band"):
+            # (2026-12-05) 검은 띠를 두른 마커(PIP 표시)는 색 마스크에서 두 조각으로 갈라진다 → 5 px 까지의 틈을 메워 한 덩어리로 찾고,
+            # 띠가 있는지는 아래에서 메우기 전 마스크(sub_raw)로 잰다 (band_score).
+            sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, BAND_KERNEL)
         n, lab, cs, cents = cv2.connectedComponentsWithStats(sub)    # lab 은 잘라낸 사각형(ox, oy 시작) 좌표, cs/cents 는 전체 좌표로
         if full:
             m = mc
@@ -421,6 +459,19 @@ def analyze(cam, it, rngs, on, cfg, tracks):
                     rejected.append(b)
             rejected += [b for b in loose if id(b) not in got_b]
             keep.sort(key=lambda b: (b["held"] > 0, -b["area"]))
+            if cfg.get("band"):                             # 채택된 마커마다 '검은 띠' 점수 (트랙마다 최근 몇 프레임을 평활 → 한 프레임 튀는 값 제거)
+                for t in tr:
+                    b = t["b"]
+                    if b is None or b.get("lab") is None or not t["conf"]:
+                        continue
+                    if "band" in t and (t["age"] & 1):          # 띠 점수는 트랙마다 두 프레임에 한 번만 다시 잼 (계산 시간 절반. 평활값은 매 프레임 전달)
+                        b["band"] = round(t["band"], 3)
+                        continue
+                    x, y, w, h = cs[b["lab"], :4].tolist()
+                    raw_ = band_score(sub_raw[y - oy:y - oy + h, x - ox:x - ox + w], lab[y - oy:y - oy + h, x - ox:x - ox + w] == b["lab"],
+                                      it["hsv"][y:y + h, x:x + w, 2])
+                    t["band"] = raw_ if "band" not in t else 0.5 * t["band"] + 0.5 * raw_
+                    b["band"] = round(t["band"], 3)
             acc = np.zeros(m.shape, np.uint8)               # 채택된 덩어리만 (bbox 안에서만 칠함)
             for b in keep:
                 if b["lab"] is not None:

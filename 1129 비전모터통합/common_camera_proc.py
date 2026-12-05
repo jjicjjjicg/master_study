@@ -69,7 +69,7 @@ class _FrameWriter:
             for b in r["blobs"]:
                 xyz = b.get("xyz")
                 blobs.append([k, round(b["x"], 2), round(b["y"], 2), None if xyz is None else [round(float(v), 1) for v in xyz],
-                              int(bool(b.get("held"))), int(bool(b.get("loose")))])
+                              int(bool(b.get("held"))), int(bool(b.get("loose"))), float(b.get("band", 0.0))])     # 7번째 = 검은 띠 점수
         try:
             self.q.put_nowait((it["color"], it["depth"], it["t"], it["ts_ms"], blobs))
         except queue.Full:

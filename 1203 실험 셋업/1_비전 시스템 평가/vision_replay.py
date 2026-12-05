@@ -70,6 +70,21 @@ class Replay:
         self.per = None                                   # 마지막 프레임의 손별 관측 (살펴보기용)
         self.fused = None
 
+    def use_calib(self, calib_dir=None):
+        """녹화에 저장된 카메라 위치 대신 보정 폴더(calib/pair_<기준>_<옆>.json)의 값을 씀.
+        보정을 다시 한 뒤, 그 전에 찍은 녹화로 새 보정이 맞는지 볼 때 (그 사이 카메라가 안 움직였다면)."""
+        calib_dir = calib_dir or os.path.join(CTRL_DIR, "calib")
+        out = {}
+        for s in self.serials:
+            if s == self.s_ref:
+                continue
+            p = os.path.join(calib_dir, f"pair_{self.s_ref}_{s}.json")
+            with open(p, "r", encoding="utf-8") as fp:
+                d = json.load(fp)
+            self.pose[s] = (np.array(d["R"], float), np.array(d["t_mm"], float).reshape(3))
+            out[self.tag[s]] = dict(date=d.get("date"), board_err_mm=d.get("board_err_mm"), n_views=d.get("n_views"))
+        return out
+
     def use_fit(self):
         import hand_fit
         self.fit = hand_fit.MultiFit(self.hands, self.back_cols)
@@ -97,14 +112,15 @@ class Replay:
         R, t = self.pose[s]
         out = {}
         for b in c["blobs"]:
-            k, x, y, xyz, held, loose = b
+            k, x, y, xyz, held, loose = b[:6]
+            band = float(b[6]) if len(b) > 6 else 0.0         # (12-05 이후 녹화) 검은 띠 점수
             if held:
                 continue
             dc = deproject(self.intr[s], x, y)
             p_ = (R @ np.array(xyz, float) + t) if xyz is not None else None
             if p_ is not None and np.linalg.norm(p_) > self.max_dist:
                 p_ = None
-            out.setdefault(k, []).append(dict(cam=self.tag[s], p=p_, o=t.copy(), d=G.unit(R @ dc), weak=bool(loose), px=(x, y)))
+            out.setdefault(k, []).append(dict(cam=self.tag[s], p=p_, o=t.copy(), d=G.unit(R @ dc), weak=bool(loose), px=(x, y), band=band))
         return out
 
     def hand_of(self, p, o, d, centers, clouds, anchors):

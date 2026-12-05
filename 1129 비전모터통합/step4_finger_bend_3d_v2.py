@@ -244,6 +244,11 @@ def main():
     ap.add_argument("--depth-every", type=int, default=1, help="depth 는 N 프레임마다 하나만 저장 (기본 1 = 전부)")
     ap.add_argument("--threads", action="store_true",
                     help="카메라 분석을 별도 프로세스가 아니라 이 프로그램 안의 스레드로 (예전 방식, 느림. 문제 확인용)")
+    ap.add_argument("--band", nargs="*", default=None, metavar="HAND",
+                    help="(2026-12-05) PIP 마커에 두른 검은 띠를 찾아, 띠가 보인 마커는 PIP 칸에만 넣음 (O 등록 뒤, 검지·중지). "
+                         "띠가 있는 손 이름을 적음: --band H1.  이름 없이 --band 만 쓰면 모든 손")
+    ap.add_argument("--band-check", nargs="*", default=None, metavar="HAND",
+                    help="검은 띠를 찾아 세기만 함 (순서에는 안 씀): 띠가 보인 마커가 PIP 칸에 들어간 비율로 지금 순서가 맞는지 확인")
     ap.add_argument("--fit", action="store_true",
                     help="뼈대 피팅(hand_fit.py, 2026-12-03 시험판): 등록한 손 뼈대를 모든 카메라 검출에 직접 맞춰 각도를 냄. 실제 카메라로는 아직 안 돌려 봄")
     ap.add_argument("--no-lock", action="store_true",
@@ -325,8 +330,16 @@ def main():
             for k in back_cols:
                 expect[s][k] = 1 + SPARE
     back_owner = {c_: i for i, c_ in enumerate(back_cols)} if back_cols else {}     # 손등 색 → 손 번호
+    band_use = args.band is not None or args.band_check is not None                 # 검은 띠(PIP 표시) 찾기
+    band_hands = (args.band if args.band is not None else args.band_check) or [h["name"] for h in hands] if band_use else []
     cfg = {s: dict(filter=True, circ=args.circ_ref if s == s_ref else args.circ, px=args.px_range, size=0, max_depth=0, stable=args.stable,
-                   hold=args.hold, xyz=True, expect=expect[s]) for s in serials}
+                   hold=args.hold, xyz=True, expect=expect[s], band=band_use) for s in serials}
+    if args.band_check is not None:
+        import common_hand_geom_v2 as _G
+        _G.BAND_ENFORCE = False
+        print("검은 띠(PIP 표시): 세기만 함 (--band-check). 순서 정하는 데는 안 씀")
+    elif band_use:
+        print("검은 띠(PIP 표시) 켬 (--band): 띠가 보인 마커는 PIP 칸에만 (O 로 등록한 검지·중지)")
     # 작업 영역 (step2 에서 W 키로 그린 다각형, workspace.json): 그 안에서만 마커를 찾음
     ws_pts = {s: v for s, v in load_workspace((W, H)).items() if s in serials}
     for s in serials:
@@ -381,6 +394,10 @@ def main():
         to_disp = lambda X: X
         up, fwd = np.array([0, -1.0, 0]), np.array([0, 0, 1.0])
     models = [HandModel(h["name"], smooth=args.smooth, hold=args.hold3d) for h in hands]
+    for h, m_ in zip(hands, models):
+        m_.band_on = h["name"] in band_hands               # 띠가 있는 장갑을 낀 손만
+    if band_use:
+        print("  띠가 있는 손:", ", ".join(band_hands))
     fitter = None
     if args.fit:
         if back_cols and len(back_cols) == len(hands):
@@ -493,7 +510,8 @@ def main():
                 p_ = (R @ xyz + t) if xyz is not None else None
                 if p_ is not None and np.linalg.norm(p_) > args.max_dist:
                     p_ = None                                 # depth 가 배경을 읽음 → 광선만 씀 (삼각측량은 가능)
-                L.append(dict(cam=tag[c.serial], p=p_, o=t.copy(), d=unit(R @ dc), weak=bool(b.get("loose"))))
+                L.append(dict(cam=tag[c.serial], p=p_, o=t.copy(), d=unit(R @ dc), weak=bool(b.get("loose")),
+                              band=float(b.get("band", 0.0))))
             out[k] = L
         bands = [(R @ b["xyz"] + t, b.get("hand")) for b in d_["band"]
                  if b["xyz"] is not None and np.linalg.norm(R @ b["xyz"] + t) <= args.max_dist]
@@ -666,6 +684,7 @@ def main():
                 cols += [f"{hn}_{f['key']}_total_deg", f"{hn}_{f['key']}_curl"]
                 cols += [f"{hn}_{f['key']}_{jn}_est" for jn in f["joints"]]          # 1 = 마커가 안 보여서 추정한 값
                 cols += [f"{hn}_{f['key']}_reorder"]                                 # (v2) 순서를 바로잡은 누적 횟수
+                cols += [f"{hn}_{f['key']}_band"]                                    # 검은 띠가 보인 마커가 들어간 칸 이름 (없으면 빈칸)
         # PC 시계(time.time()): 이 줄을 쓴 시각 / 이 각도를 만든 카메라 프레임을 받은 시각 → 모터 기록(unix_time_s)과 맞추는 기준
         return cols + ["unix_time_s", "frame_unix_time_s"]
 
@@ -690,7 +709,8 @@ def main():
                 row += [fmt(sum(fin)) if fin else "", f"{cp:.3f}" if cp is not None else ""]
                 row += [int(bool(e)) for e in m.est[k]]
                 row += [m.reorder_count[k]]
-        return row + [f"{time.time():.4f}", f"{frame_time():.4f}"]
+                row += ["" if m.band_now[k] is None else point_names(f)[m.band_now[k]]]
+        return row +[f"{time.time():.4f}", f"{frame_time():.4f}"]
 
     def raw_row(t):
         """녹화용 원본 관측 (나중에 같은 데이터로 계산 방법을 바꿔 다시 돌려볼 수 있게): 카메라별 마커 픽셀/3D(카메라 좌표)"""
@@ -705,8 +725,8 @@ def main():
                     xyz = b.get("xyz")
                     bl.append([k, round(b["x"], 2), round(b["y"], 2),
                                None if xyz is None else [round(float(q), 1) for q in xyz],
-                               int(bool(b.get("held"))), int(bool(b.get("loose")))])
-            bd = [[round(b["x"], 1), round(b["y"], 1), None if b["xyz"] is None else [round(float(q), 1) for q in b["xyz"]],
+                               int(bool(b.get("held"))), int(bool(b.get("loose"))), float(b.get("band", 0.0))])
+            bd =[[round(b["x"], 1), round(b["y"], 1), None if b["xyz"] is None else [round(float(q), 1) for q in b["xyz"]],
                    b.get("hand")] for b in d_["band"]]
             out["cams"][c.serial] = dict(ts=d_["it"]["ts_ms"], seq=d_["it"]["seq"], blobs=bl, back=bd)
         return out
@@ -821,6 +841,9 @@ def main():
         lk = " ".join(FINGER_SHORT[f_["key"]] for f_ in FINGERS if m.locked(f_["key"]))
         put(img, f"{hands[i]['name']}  3D" + (f"   LOCK {lk}" if lk else "   (not locked: open hand + O)") + (f"   reorder {ro}" if ro else ""),
             (x0 + 8, y0 + int(24 * tf / 0.6)), tf, (120, 255, 120) if lk else (255, 255, 255), 2 if tf > 0.7 else 1)
+        if m.band_on:                                       # 검은 띠가 보인 마커가 PIP 칸에 들어간 비율 (횟수)
+            bs = "  ".join(f"{FINGER_SHORT[k_]} {100 * s_:.0f}% ({n_})" for k_ in ("thumb", "index", "middle") for s_, n_ in [m.band_share(k_)] if s_ is not None)
+            put(img, "band in place (Th=MCP, In/Mi=PIP): " + (bs or "not seen yet"), (x0 + 8, y0 + int(46 * tf / 0.6)), tf * 0.8, (200, 230, 255), 1)
         if v.c is None:
             put(img, "no markers yet", (x0 + 8, y0 + h // 2), tf, (170, 170, 170))
             return
@@ -864,6 +887,9 @@ def main():
                 cv2.circle(img, pr(p), lw + 3, (255, 255, 255) if not held else (120, 120, 120), -1, cv2.LINE_AA)
                 cv2.circle(img, pr(p), lw + 1, DRAW[f["color"]], -1, cv2.LINE_AA)
                 put(img, (f["joints"] + ["TIP"])[j], (pr(p)[0] + 8, pr(p)[1] + 12), tf * 0.6, (170, 200, 170), 1)   # 마커 이름 (뿌리→손끝)
+                if m.band_now[f["key"]] == f["n"] - 1 - j:   # 이번 프레임에 검은 띠가 보인 마커 → 검은 고리
+                    cv2.circle(img, pr(p), lw + 6, (0, 0, 0), 2, cv2.LINE_AA)
+                    cv2.circle(img, pr(p), lw + 8, (255, 255, 255), 1, cv2.LINE_AA)
                 if j < len(rel) and np.isfinite(rel[j]):
                     est_ = m.est[f["key"]][j] if j < len(m.est[f["key"]]) else False
                     put(img, f"{rel[j]:.0f}" + ("*" if est_ else ""), (pr(p)[0] + 8, pr(p)[1] - 6), tf * 0.75,

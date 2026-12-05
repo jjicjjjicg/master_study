@@ -55,7 +55,11 @@ ANAT_NEG_MIN = -35.0                     # deg  검지·중지 PIP/DIP 의 부�
 ANAT_W_ANG = 2.0                         # 벌점/deg
 ANAT_SWITCH = 40.0                       # 지금 순서의 해부학 벌점 − '직전 위치 없이 고른 순서' 의 벌점이 이보다 크고
 ANAT_SWITCH_N = 3                        # 이 프레임 연속이면 순서를 바꿈
-TMPL_ASSIGN = True                       # (2026-12-03) 등록(O)한 손가락은 등록 치수로 마커를 배정 (_assign_tmpl). False = 예전 order_chain
+BAND_THR = 0.12                          # (2026-12-05) 검은 띠 점수(step2 band_score)가 이 이상이면 '띠가 보인 마커' = PIP (집계·표시 기준)
+BAND_LO, BAND_HI = 0.08, 0.20            # 벌점은 점수 BAND_LO 에서 0, BAND_HI 이상에서 전부 (정지 영상: 민무늬 0~0.05 드물게 0.13, 띠 0.15~0.38)
+BAND_PEN = 60.0                          # 띠가 보인 점을 PIP 가 아닌 칸에 넣을 때의 벌점 (mm 눈금). 등록(O)한 검지·중지에만 적용
+BAND_ENFORCE = True                      # False = 띠를 순서 정하는 데 쓰지 않고 세기만 함 (지금 순서가 얼마나 틀리는지 볼 때: step4 --band-check)
+TMPL_ASSIGN = True                      # (2026-12-03) 등록(O)한 손가락은 등록 치수로 마커를 배정 (_assign_tmpl). False = 예전 order_chain
 TMPL_THUMB = False                       # 엄지에도 적용할지. 엄지는 마커 3개·마디 길이가 비슷해 치수만으로는 구분이 약하다:
 #                                          가짜 손에서 맞는 비율 98% → 90% 로 나빠지고, 실제 녹화 두 개에서는 차이가 없어서 끔 (예전 order_chain 사용)
 SIGN_VOTES = 10                        # 굽힘 방향 확정에 필요한 증거 수 (검지/중지 PIP 를 0.5초쯤 굽히면 충분)      # 굽힘 축(검지 MCP→중지 MCP) 둘레 부호 있는 각을 쓰는 손가락 (엄지는 축이 달라 크기만)
@@ -192,7 +196,7 @@ def fuse(obs, max_gap=5.0, zmax=900.0, depth_cams=("ref",), shift=None):
                 cams_in.add(obs[q]["cam"])
         if len(group) > 2:
             X = triangulate_n([(obs[q]["o"], obs[q]["d"]) for q in group])
-        out.append(dict(p=X, src="stereo", nview=len(group)))
+        out.append(dict(p=X, src="stereo", nview=len(group), band=max(float(obs[q].get("band", 0.0)) for q in group)))
     rays = []
     for i, ob in enumerate(obs):
         if i in used:
@@ -200,8 +204,8 @@ def fuse(obs, max_gap=5.0, zmax=900.0, depth_cams=("ref",), shift=None):
         if ob.get("p") is not None and not ob.get("weak"):
             # depth 를 믿는 카메라(D455)면 보통 후보, 아니면 '약한' 후보 (다른 점으로 손가락이 안 채워질 때만 쓰임)
             out.append(dict(p=ob["p"] + ob["d"] * shift.get(ob["cam"], MARKER_R_MM), src=ob["cam"],
-                            weak=ob["cam"] not in depth_cams))
-        rays.append(dict(o=ob["o"], d=ob["d"], cam=ob["cam"],
+                            weak=ob["cam"] not in depth_cams, band=float(ob.get("band", 0.0))))
+        rays.append(dict(o=ob["o"], d=ob["d"], cam=ob["cam"], band=float(ob.get("band", 0.0)),
                          p=None if ob.get("p") is None else ob["p"] + ob["d"] * shift.get(ob["cam"], MARKER_R_MM)))
     return out, rays
 
@@ -440,7 +444,28 @@ class HandModel:
         self.seg, self.back_max, self.hold_angle = seg, back_max, hold_angle
         # (2026-12-03) 편 손(O)에서 등록한 순서·치수. reset() (T 키)으로는 지워지지 않고 reg_clear() (X 키)로만 지움.
         self.tmpl, self.reg_buf, self.reg_fixed = {}, None, 0
+        self.band_slot = {f["key"]: np.zeros(f["n"], int) for f in fingers}      # 검은 띠가 보인 점이 들어간 칸별 횟수 (손끝→뿌리)
+        self.band_now = {f["key"]: None for f in fingers}
+        self.band_on = False                               # 이 손(장갑)의 PIP 마커에 검은 띠가 있는가 (step4 --band 가 켬)
+        self.seg_max = {}                                  # 손가락별: 띠로 순서가 확인된 프레임에서 본 마디 길이의 최댓값 (굽힐 때 늘어나는 양)
         self.reset()
+
+    def _seg_hi(self, k, j, s):
+        """마디 j (등록 길이 s) 가 굽혔을 때 늘어날 수 있는 길이: (벌점이 붙기 시작하는 길이, 그 넘으면 거부하는 길이).
+        기본은 등록 길이의 1.4배+4 / 1.6배+8. 띠로 순서가 확인된 프레임에서 그보다 길게 본 적이 있으면 그만큼 넓힌다
+        (2026-12-05 녹화: 중지 DIP~PIP 가 편 손 22 mm → 굽히면 34~48 mm 로, 기본 한계를 넘어 맞는 점이 거부됐다)."""
+        soft, hard = 1.4 * s + 4.0, 1.6 * s + 8.0
+        mx = self.seg_max.get(k)
+        if mx is not None:
+            soft, hard = max(soft, float(mx[j]) + 2.0), max(hard, float(mx[j]) + 8.0)
+        return soft, hard
+
+    def band_share(self, k):
+        """검은 띠가 보인 프레임 중 제자리(검지·중지 = PIP, 엄지 = MCP)에 들어간 비율과 횟수. 아직 안 보였으면 (None, 0)"""
+        tot = int(self.band_slot[k].sum())
+        if tot == 0:
+            return None, tot
+        return float(self.band_slot[k][-2 if k in HINGE_FINGERS else -1]) / tot, tot
 
     # ------------------------------------------------------------------ (2026-12-03) 편 손에서 순서·치수 등록 → 잠금
     # 편 손은 순서가 가장 확실한 자세다: 손등 마커에서 먼 순서 = 손끝 → 뿌리, 그리고 그 순서가 '가장 짧게 잇는 순서'와 같다.
@@ -524,7 +549,14 @@ class HandModel:
     def locked(self, k):
         return k in self.tmpl
 
-    def _assign_tmpl(self, k, P, pen, prev, anat, miss_pen=35.0, w_prev=0.3):
+    def _reach(self, k):
+        """이 손가락 마커가 손등 마커에서 떨어질 수 있는 최대 거리 [mm] (등록 치수로. 등록 전이면 220)."""
+        t = self.tmpl.get(k)
+        if t is None:
+            return 220.0
+        return float(t["palm_d"]) + sum(self._seg_hi(k, q, float(s))[0] for q, s in enumerate(t["seglen"])) + 15.0
+
+    def _assign_tmpl(self, k, P, pen, prev, anat, miss_pen=35.0, w_prev=0.15, band=None):
         """(2026-12-03) 등록한 손가락의 마커 배정. 반환 idx (n,) 손끝→뿌리 칸마다 P 의 번호 또는 -1.
         order_chain 은 후보가 n 개 이상이면 반드시 n 개를 다 써서, 틀린 점이 하나만 섞여도(한 카메라 depth 가 책상을 읽은 점 등)
         사슬 전체가 '말이 안 됨'으로 버려졌다 (녹화 rec_20261203_194301 37초: 삼각측량된 DIP·PIP·MCP 3개가 있는데도 전부 버림).
@@ -533,6 +565,7 @@ class HandModel:
         t = self.tmpl[k]
         n, m = len(t["seglen"]) + 1, len(P)
         sl = [float(x) for x in t["seglen"]]
+        hi = [self._seg_hi(k, q, sl[q]) for q in range(n - 1)]
         hinge = k in HINGE_FINGERS
         ref = self.ref if (self.ref is not None and self.ref_miss <= self.hold) else None
         tol = ANAT_PALM_TOL if hinge else 15.0
@@ -559,6 +592,9 @@ class HandModel:
                 if i in used:
                     continue
                 c = cost + pen[i]
+                if band is not None and j != n - 2 and BAND_ENFORCE and self.band_on and band[i] > BAND_LO:
+                    # 검은 띠가 보인 점은 PIP 칸(뿌리에서 둘째)에만. 점수가 애매하면(BAND_LO~BAND_THR+) 벌점도 작게
+                    c += BAND_PEN * min(1.0, (band[i] - BAND_LO) / (BAND_HI - BAND_LO))
                 if dprev is not None and dprev[i][j] is not None:
                     c += w_prev * dprev[i][j]
                 if j == n - 1 and dref is not None:
@@ -568,13 +604,16 @@ class HandModel:
                     c += ANAT_W_PALM * max(0.0, e - tol)
                 if last is not None:
                     L = D[i][cur[last]]
-                    if last == j + 1:                         # 이웃 칸: 마디 길이 (굽히면 15~30% 늘어남)
+                    if last == j + 1:                         # 이웃 칸: 마디 길이 (굽히면 늘어남)
                         s = sl[j]
-                        if L < s - 10.0 or L > 1.6 * s + 8.0:
+                        soft, hard = hi[j]
+                        if L < s - 10.0 or L > hard:
                             continue
-                        c += 3.0 * max(0.0, s - L - 4.0) + 1.0 * max(0.0, L - 1.4 * s - 4.0)
+                        # 늘어난 만큼 약한 벌점(0.3/mm)을 항상 준다. 2026-12-05 녹화: 가만히 있는 손의 중지에서 DIP·PIP 가 뒤바뀐 배정
+                        # (마디 50·24·73 mm, 등록 26·24·49)이 '한계 안'이라 벌점이 10 뿐이었고, 직전 위치 벌점(14)보다 싸서 200초 동안 안 돌아왔다.
+                        c += 3.0 * max(0.0, s - L - 4.0) + 1.0 * max(0.0, L - soft) + 0.3 * max(0.0, L - s - 3.0)
                     else:                                     # 사이에 빈 칸: 그 사이 마디 길이의 합보다 멀 수 없음
-                        if L < 8.0 or L > 1.4 * sum(sl[j:last]) + 6.0:
+                        if L < 8.0 or L > sum(hi[q][0] for q in range(j, last)) + 2.0:
                             continue
                 cur[j] = i
                 used.add(i)
@@ -920,7 +959,7 @@ class HandModel:
         for a, si in ((j - 1, j - 1), (j + 1, j)):            # (이웃 번호, 마디 번호): 마디 i = 점 i ~ 점 i+1
             if 0 <= a < len(pts) and pts[a] is not None and finite(pts[a]):
                 L = float(_norm(pts[j] - pts[a]))
-                if L < sl[si] - short or L > sl[si] * (1 + long_frac) + 4.0:
+                if L < sl[si] - short or L > max(sl[si] * (1 + long_frac) + 4.0, self._seg_hi(k, si, float(sl[si]))[0] + 2.0):
                     bad += 1
         return bad
 
@@ -1044,6 +1083,20 @@ class HandModel:
             if prev is not None:                                  # 추적 중이면 약한 후보(D435 depth)는 안 씀 → 광선으로만
                 obs = [o for o in obs if not o.get("weak")]
             obs = dedupe(obs)
+            # (2026-12-05) 손등 마커에서 이 손가락이 닿을 수 없는 곳의 점은 이 손 것이 아니다 (다른 손의 같은 색 마커가 넘어온 것).
+            # 녹화 rec_20261205_191950: 두 손이 한 카메라에서 겹쳐 보일 때 H2 의 파랑 마커가 H1 검지로 들어와 300 mm 떨어진 곳에 뼈대가 그려졌다.
+            if self.ref is not None and self.ref_miss <= self.hold and k in self.tmpl:
+                lim_ = self._reach(k)
+                obs = [o for o in obs if float(_norm(np.asarray(o["p"], float) - self.ref)) <= lim_]
+                # 들고 있던 점이 그 밖으로 나가 있으면 버리고 다시 찾는다
+                for j in range(n):
+                    if finite(self.pts[k][j]) and float(_norm(self.pts[k][j] - self.ref)) > lim_ + 20.0:
+                        self.pts[k][j] = np.nan
+                        self.src[k][j], self.miss[k][j] = "-", self.hold + 1
+                prev = self.pts[k].copy()
+                prev[self.miss[k] > self.hold] = np.nan
+                if np.isfinite(prev).all(1).sum() < 2:
+                    prev = None
             pen = [0.0 if o["src"] == "stereo" else (30.0 if o.get("weak") else 10.0) for o in obs]
             sl = self.seglen[k] if self.seg_n[k] >= 10 else None
             # (v2) 해부학 조건: 손등 마커(최근에 본 것), 손등~MCP 학습 거리, 굽힘 축(검지·중지, 부호가 정해진 뒤)
@@ -1057,10 +1110,20 @@ class HandModel:
                 if len(Pobs) > n + 3:                             # 후보가 너무 많으면 믿을 만한 것부터 n+3 개만
                     keep = sorted(range(len(Pobs)), key=lambda i: pen[i])[:n + 3]
                     obs, pen, Pobs = [obs[i] for i in keep], [pen[i] for i in keep], [Pobs[i] for i in keep]
-                idx = self._assign_tmpl(k, Pobs, pen, prev, anat)
+                idx = self._assign_tmpl(k, Pobs, pen, prev, anat, band=[float(o.get("band", 0.0)) for o in obs])
             else:
                 idx = order_chain(Pobs, n, prev, orient, pen=pen, seglen=sl, anat=anat)
             switched = False
+            # (2026-12-05) 엄지: 검은 띠는 MCP(뿌리) 마커에 있다. 마커 3개가 다 잡혔고 띠가 하나만 보이는데 그 점이 뿌리 칸이 아니면,
+            # 띠 = MCP, 나머지는 띠에서 가까운 쪽이 IP, 먼 쪽이 TIP 으로 바로 다시 배정
+            if self.band_on and BAND_ENFORCE and k in self.tmpl and k not in HINGE_FINGERS and (idx >= 0).all():
+                jb = [j for j in range(n) if float(obs[idx[j]].get("band", 0.0)) >= BAND_THR]
+                if len(jb) == 1 and jb[0] != n - 1:
+                    root = int(idx[jb[0]])
+                    rest = sorted((int(i) for i in idx if int(i) != root), key=lambda i: -float(_norm(Pobs[i] - Pobs[root])))
+                    idx = np.array(rest + [root])
+                    switched = True
+                    self.reorder_count[k] += 1
             # (v2) 꼬인 순서에서 빠져나오기: 마커가 다 보이는데, 직전 위치에 끌려 고른 순서가 해부학적으로 훨씬 나쁘면
             if not use_tmpl and prev is not None and len(Pobs) >= n and (idx >= 0).all():
                 alt = order_chain(Pobs, n, None, orient, pen=pen, seglen=sl, anat=anat)
@@ -1112,8 +1175,28 @@ class HandModel:
                     else:
                         self.pts[k][j] = self._filt(self.pts[k][j], X)
                     self.src[k][j], self.miss[k][j] = obs[idx[j]]["src"], 0
+            # (2026-12-05) 검은 띠(PIP 표시)가 보인 점이 어느 칸에 들어갔나 — 확인용 집계. PIP 칸(n-2)이 아니면 순서가 틀린 것
+            self.band_now[k] = None
+            for j in range(n):
+                if self.band_on and idx[j] >= 0 and float(obs[idx[j]].get("band", 0.0)) >= BAND_THR:
+                    self.band_slot[k][j] += 1
+                    self.band_now[k] = j
+            # 띠가 PIP 칸에 있고 마커 4개가 다 삼각측량된 프레임 = 순서가 확인된 프레임 → 이때 본 마디 길이로 '늘어나는 한계'를 넓힘
+            if (self.band_on and k in self.tmpl and k in HINGE_FINGERS and self.band_now[k] == n - 2 and (idx >= 0).all()
+                    and all(obs[i]["src"] == "stereo" for i in idx)):
+                Lb = _norm(np.diff(np.array([obs[i]["p"] for i in idx]), axis=0), axis=1)
+                s0 = np.asarray(self.tmpl[k]["seglen"], float)
+                Lb = np.minimum(Lb, 2.4 * s0)                       # 터무니없는 값은 제한
+                mx = self.seg_max.get(k)
+                if mx is None:
+                    mx = self.seg_max[k] = np.maximum(s0, 0.0)
+                up = Lb > mx
+                mx[up] += 0.2 * (Lb[up] - mx[up])                   # 한 프레임 튄 값에 끌려가지 않게 천천히 올림
             # 못 채운 칸: 직전 위치에서 15mm 이내를 지나는 광선이 있으면 그 광선 위 가장 가까운 점
             free = list(rays.get(f["color"], []))
+            if self.ref is not None and self.ref_miss <= self.hold and k in self.tmpl:      # 이 손가락이 닿을 수 없는 곳을 지나는 광선은 안 씀
+                lim_ = self._reach(k)
+                free = [r_ for r_ in free if ray_dist(self.ref, r_["o"], r_["d"]) <= lim_]
             # 1) MCP: 손바닥 치수 + 광선  2) 나머지: 마디 길이 + 광선 (뿌리에서 손끝으로)  3) 그래도 남으면 직전 위치를 광선에 투영
             if idx[n - 1] < 0 and free and self._palm_ready(k):
                 pr = self._palm_ray(k, free)
