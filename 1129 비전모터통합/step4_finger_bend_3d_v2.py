@@ -81,10 +81,18 @@ from vision_link import CommandListener, VisionSender
 RESULT_DIR = HERE / "results"
 ROM_PATH = RESULT_DIR / "bend_rom.json"
 REC_FPS = 15
-RENDER_FPS = 15           # 화면 그리기 최대 횟수/초 (각도 계산·CSV 는 카메라 프레임마다)
+RENDER_FPS = 8            # 화면 그리기 최대 횟수/초 (각도 계산·CSV 는 카메라 프레임마다). --render-fps 로 바꿈.
+#                           2026-12-05 측정: 화면을 그리는 동안 각도 계산 스레드가 밀린다 (같은 파이썬 프로세스).
+#                           15 → 각도 32회/초·지연 66 ms,  8 → 44회/초·40 ms,  5 → 57회/초·36 ms,  1 → 69회/초·31 ms
 SPARE = 0                 # 2D 후보 여유 개수 (색마다). 0 = 마커 개수 그대로 (배경 가짜 점은 손 영역 제한으로 막음)
 ROM_SEC = 2.0
 ANGLE_DEF = "signed-knuckle-axis-v2"   # 각도 정의 버전 (바뀌면 옛 O/K 기준은 자동으로 안 씀)
+def put1(img, text, org, scale=0.5, color=(255, 255, 255), thick=1):
+    """테두리 없는 글자 (어두운 바탕의 3D·옆모습 칸용). put() 은 테두리 때문에 글자 하나에 putText 5번 → 화면 한 장에 350번 가까이 불려
+    그리기가 느렸고, 그리는 동안 각도 계산 스레드가 밀렸다 (2026-12-05 측정: 그리기 한 번 68 ms)."""
+    cv2.putText(img, text, org, FONT, scale, color, thick, cv2.LINE_AA)
+
+
 FINGER_SHORT = dict(thumb="Th", index="In", middle="Mi")
 MARK_LAB = {f["color"]: [j[0] for j in f["joints"]] + ["T"] for f in FINGERS}      # 색 → 마커 이름 첫 글자 (뿌리→손끝)
 BG = (24, 24, 24)
@@ -244,6 +252,8 @@ def main():
     ap.add_argument("--depth-every", type=int, default=1, help="depth 는 N 프레임마다 하나만 저장 (기본 1 = 전부)")
     ap.add_argument("--threads", action="store_true",
                     help="카메라 분석을 별도 프로세스가 아니라 이 프로그램 안의 스레드로 (예전 방식, 느림. 문제 확인용)")
+    ap.add_argument("--timing", action="store_true", help="단계별 처리 시간을 5초마다 results/timing.txt 에 적음 (카메라 분석 / 전달 / 기다림 / 3D 계산)")
+    ap.add_argument("--render-fps", type=float, default=RENDER_FPS, help="화면 그리기 횟수/초 (기본 8). 낮출수록 각도 계산이 빨라지고 지연이 줄어듦 (제어 실험 때는 5 이하 권장)")
     ap.add_argument("--band", nargs="*", default=None, metavar="HAND",
                     help="(2026-12-05) PIP 마커에 두른 검은 띠를 찾아, 띠가 보인 마커는 PIP 칸에만 넣음 (O 등록 뒤, 검지·중지). "
                          "띠가 있는 손 이름을 적음: --band H1.  이름 없이 --band 만 쓰면 모든 손")
@@ -333,7 +343,7 @@ def main():
     band_use = args.band is not None or args.band_check is not None                 # 검은 띠(PIP 표시) 찾기
     band_hands = (args.band if args.band is not None else args.band_check) or [h["name"] for h in hands] if band_use else []
     cfg = {s: dict(filter=True, circ=args.circ_ref if s == s_ref else args.circ, px=args.px_range, size=0, max_depth=0, stable=args.stable,
-                   hold=args.hold, xyz=True, expect=expect[s], band=band_use) for s in serials}
+                   hold=args.hold, xyz=True, expect=expect[s], band=band_use, band_skip=tuple(all_backs)) for s in serials}
     if args.band_check is not None:
         import common_hand_geom_v2 as _G
         _G.BAND_ENFORCE = False
@@ -774,7 +784,7 @@ def main():
             res["_band"] = dict(mask=d_["bmask"], all=d_["bmask"], blobs=[], rejected=[], extra=0)
         sc = tw / W
         if use_proc:                                    # 화면용 그림은 카메라 프로세스가 만들어 보냄 (작업 영역 표시 포함)
-            c.set_view(st["view"], (tw, th_), RENDER_FPS)
+            c.set_view(st["view"], (tw, th_), args.render_fps)
             tile = d_["it"].get("tile")
             if tile is None:
                 img = np.full((th_, tw, 3), 30, np.uint8)
@@ -839,13 +849,13 @@ def main():
             v.c = c_now if v.c is None else 0.9 * v.c + 0.1 * c_now
         ro = "  ".join(f"{FINGER_SHORT[k_]}{n_}" for k_, n_ in m.reorder_count.items() if n_)
         lk = " ".join(FINGER_SHORT[f_["key"]] for f_ in FINGERS if m.locked(f_["key"]))
-        put(img, f"{hands[i]['name']}  3D" + (f"   LOCK {lk}" if lk else "   (not locked: open hand + O)") + (f"   reorder {ro}" if ro else ""),
+        put1(img, f"{hands[i]['name']}  3D" + (f"   LOCK {lk}" if lk else "   (not locked: open hand + O)") + (f"   reorder {ro}" if ro else ""),
             (x0 + 8, y0 + int(24 * tf / 0.6)), tf, (120, 255, 120) if lk else (255, 255, 255), 2 if tf > 0.7 else 1)
         if m.band_on:                                       # 검은 띠가 보인 마커가 PIP 칸에 들어간 비율 (횟수)
             bs = "  ".join(f"{FINGER_SHORT[k_]} {100 * s_:.0f}% ({n_})" for k_ in ("thumb", "index", "middle") for s_, n_ in [m.band_share(k_)] if s_ is not None)
-            put(img, "band in place (Th=MCP, In/Mi=PIP): " + (bs or "not seen yet"), (x0 + 8, y0 + int(46 * tf / 0.6)), tf * 0.8, (200, 230, 255), 1)
+            put1(img, "band in place (Th=MCP, In/Mi=PIP): " + (bs or "not seen yet"), (x0 + 8, y0 + int(46 * tf / 0.6)), tf * 0.8, (200, 230, 255), 1)
         if v.c is None:
-            put(img, "no markers yet", (x0 + 8, y0 + h // 2), tf, (170, 170, 170))
+            put1(img, "no markers yet", (x0 + 8, y0 + h // 2), tf, (170, 170, 170))
             return
         rx, uy = v.basis()
         s = min(w, h) / 230.0
@@ -886,15 +896,15 @@ def main():
                 held = m.src[f["key"]][f["n"] - 1 - j] in ("hold", "est")   # 안 보여서 추정 중인 마커 → 회색 테두리
                 cv2.circle(img, pr(p), lw + 3, (255, 255, 255) if not held else (120, 120, 120), -1, cv2.LINE_AA)
                 cv2.circle(img, pr(p), lw + 1, DRAW[f["color"]], -1, cv2.LINE_AA)
-                put(img, (f["joints"] + ["TIP"])[j], (pr(p)[0] + 8, pr(p)[1] + 12), tf * 0.6, (170, 200, 170), 1)   # 마커 이름 (뿌리→손끝)
+                put1(img, (f["joints"] + ["TIP"])[j], (pr(p)[0] + 8, pr(p)[1] + 12), tf * 0.6, (170, 200, 170), 1)   # 마커 이름 (뿌리→손끝)
                 if m.band_now[f["key"]] == f["n"] - 1 - j:   # 이번 프레임에 검은 띠가 보인 마커 → 검은 고리
                     cv2.circle(img, pr(p), lw + 6, (0, 0, 0), 2, cv2.LINE_AA)
                     cv2.circle(img, pr(p), lw + 8, (255, 255, 255), 1, cv2.LINE_AA)
                 if j < len(rel) and np.isfinite(rel[j]):
                     est_ = m.est[f["key"]][j] if j < len(m.est[f["key"]]) else False
-                    put(img, f"{rel[j]:.0f}" + ("*" if est_ else ""), (pr(p)[0] + 8, pr(p)[1] - 6), tf * 0.75,
+                    put1(img, f"{rel[j]:.0f}" + ("*" if est_ else ""), (pr(p)[0] + 8, pr(p)[1] - 6), tf * 0.75,
                         (150, 150, 150) if est_ else (255, 255, 255), 1)
-        put(img, "drag: rotate  dbl-click: reset", (x0 + 8, y0 + h - 8), tf * 0.65, (150, 150, 150), 1)
+        put1(img, "drag: rotate  dbl-click: reset", (x0 + 8, y0 + h - 8), tf * 0.65, (150, 150, 150), 1)
         cv2.rectangle(img, (x0, y0), (x0 + w - 1, y0 + h - 1), (90, 90, 90), 1)
 
     def draw_side(img, rect, i, tf):
@@ -920,12 +930,12 @@ def main():
                 title = f"{k}"
             if k in HINGE_FINGERS and not m.sign_ready:
                 title += "   [bend & open once: direction]"
-            put(img, title, (x0 + 8, ry + int(22 * tf / 0.6)), tf * 0.9, DRAW[f["color"]], th)
+            put1(img, title, (x0 + 8, ry + int(22 * tf / 0.6)), tf * 0.9, DRAW[f["color"]], th)
             # 관절별 각도
             ests = m.est[k]
             txt = "   ".join((f"{jn} {a:.0f}{'*' if e else ''}" if np.isfinite(a) else f"{jn} -")
                              for jn, a, e in zip(f["joints"], rel, ests))      # * = 마커가 잠깐 안 보여서 추정한 값
-            put(img, txt, (x0 + 8, ry + int(44 * tf / 0.6)), tf * 0.75, (230, 230, 230), 1)
+            put1(img, txt, (x0 + 8, ry + int(44 * tf / 0.6)), tf * 0.75, (230, 230, 230), 1)
             # 굽힘 정도 막대
             bx0, bw = x0 + w - int(w * 0.16), int(w * 0.11)
             by0, bh = ry + int(rh * 0.25), int(rh * 0.65)
@@ -933,9 +943,9 @@ def main():
             if cp is not None:
                 fh = int(bh * min(cp, 1.0))
                 cv2.rectangle(img, (bx0 + 1, by0 + bh - fh), (bx0 + bw - 1, by0 + bh - 1), DRAW[f["color"]], -1)
-                put(img, f"{cp * 100:.0f}%", (bx0 - 4, by0 - 4), tf * 0.75, (255, 255, 255), 1)
+                put1(img, f"{cp * 100:.0f}%", (bx0 - 4, by0 - 4), tf * 0.75, (255, 255, 255), 1)
             else:
-                put(img, "O/K", (bx0 + 2, by0 + bh // 2), tf * 0.6, (130, 130, 130), 1)
+                put1(img, "O/K", (bx0 + 2, by0 + bh // 2), tf * 0.6, (130, 130, 130), 1)
             # 옆모습: 실제 마디 길이, (편 상태 기준) 각도
             prof = side_profile(m.vis[k], m.vis_ref, rel)
             if prof is None:
@@ -962,23 +972,45 @@ def main():
                 if not np.isfinite(a) or pi >= len(pts) or (jj == 0 and not has_back):
                     continue
                 e_ = m.est[k][jj] if jj < len(m.est[k]) else False
-                put(img, f"{a:.0f}" + ("*" if e_ else ""), (pts[pi][0] + 6, pts[pi][1] - 8), tf * 0.7,
+                put1(img, f"{a:.0f}" + ("*" if e_ else ""), (pts[pi][0] + 6, pts[pi][1] - 8), tf * 0.7,
                     (150, 150, 150) if e_ else (255, 255, 120), 1)
             cv2.line(img, (x0, ry + rh - 1), (x0 + w, ry + rh - 1), (60, 60, 60), 1)
         cv2.rectangle(img, (x0, y0), (x0 + w - 1, y0 + h - 1), (90, 90, 90), 1)
 
     io_lock = threading.Lock()
+    tim = dict(rows=[], t0=time.time())
 
     def fusion_step():
         """카메라들이 분석해 둔 새 프레임을 모아 3D·각도 계산 (+ 기준 자세 기록, CSV 기록). 새 프레임이 있었으면 True"""
         nonlocal cap, rec
         if st["frozen"]:
             return False
-        if not any([work(c) for c in cams]):
+        t_f0 = time.time()
+        new = [work(c) for c in cams]
+        if not any(new):
             return False
         update_models()
         if sender is not None:
             send_angles()
+        if args.timing:                           # (2026-12-05) 어디서 시간이 걸리는지: 새 프레임마다 단계별 시간 [ms]
+            t_f1 = time.time()
+            for c, nw in zip(cams, new):
+                it_ = data.get(c.serial, {}).get("it") if nw else None
+                if it_ is not None and "t_recv" in it_:
+                    tim["rows"].append((it_["t_done"] - it_["t"], it_["t_recv"] - it_["t_done"], t_f0 - it_["t_recv"], t_f1 - t_f0, t_f1 - it_["t"])
+                                       + tuple(it_.get("dbg") or (0, 0, 0, 0)))
+            if t_f1 - tim["t0"] >= 5.0 and tim["rows"]:
+                A = np.array(tim["rows"]) * 1e3
+                line = (f"{datetime.now():%H:%M:%S}  n {len(A)}  ({len(A) / (t_f1 - tim['t0']):.1f}/s)   median / p95 [ms]:  camera process {np.median(A[:, 0]):.1f} / {np.percentile(A[:, 0], 95):.1f}"
+                        f"   pipe {np.median(A[:, 1]):.1f} / {np.percentile(A[:, 1], 95):.1f}   wait for fusion {np.median(A[:, 2]):.1f} / {np.percentile(A[:, 2], 95):.1f}"
+                        f"   fusion {np.median(A[:, 3]):.1f} / {np.percentile(A[:, 3], 95):.1f}   total {np.median(A[:, 4]):.1f} / {np.percentile(A[:, 4], 95):.1f}"
+                        f"   | camera process split: before analysis {np.median(A[:, 5]):.1f}  marker analysis {np.median(A[:, 6]):.1f} / {np.percentile(A[:, 6], 95):.1f}"
+                        f"  tile+pack {np.median(A[:, 7]):.1f} / {np.percentile(A[:, 7], 95):.1f}  previous send {np.median(A[:, 8]):.1f} / {np.percentile(A[:, 8], 95):.1f}")
+                rr = np.array(tim.get("render") or [(0.0, 0.0)]) * 1e3
+                line += f"   | screen: {len(rr) / (t_f1 - tim['t0']):.1f} draws/s, draw {np.median(rr[:, 0]):.1f} ms + show {np.median(rr[:, 1]):.1f} ms"
+                with open(RESULT_DIR / "timing.txt", "a", encoding="utf-8") as fp_:
+                    fp_.write(line + "\n")
+                tim["rows"], tim["t0"], tim["render"] = [], t_f1, []
         st["n_upd"] += 1
         if time.time() - st["t_upd"] >= 1.0:
             st["upd_hz"], st["n_upd"], st["t_upd"] = st["n_upd"] / (time.time() - st["t_upd"]), 0, time.time()
@@ -1120,7 +1152,12 @@ def main():
     try:
         while True:
             # 화면은 1초에 최대 RENDER_FPS 번만 그림 (그리기·녹화가 느려도 각도 계산은 카메라 속도로 계속)
-            do_render = time.time() - st["t_render"] >= 1.0 / RENDER_FPS
+            do_render = time.time() - st["t_render"] >= 1.0 / args.render_fps
+            if do_render and args.timing and tim.get("prof_n", 0) < 80:          # (시간 재기) 화면 그리기 80번을 함수별로
+                if "prof" not in tim:
+                    import cProfile
+                    tim["prof"] = cProfile.Profile()
+                tim["prof"].enable()
             if do_render:
                 st["t_render"] = time.time()
                 # ---- 배치
@@ -1134,7 +1171,10 @@ def main():
                 bf, bth = 0.6 * ui, (2 if ui >= 1.1 else 1)
                 blh = int(cv2.getTextSize("Ag", FONT, bf, bth)[0][1] * 2.0)
                 bar_h = blh + 10
-                canvas = np.full((wh, ww, 3), BG, np.uint8)
+                canvas = st.get("canvas")                       # 화면 버퍼를 다시 씀 (매번 새로 만들지 않음)
+                if canvas is None or canvas.shape[:2] != (wh, ww):
+                    canvas = st["canvas"] = np.empty((wh, ww, 3), np.uint8)
+                canvas[:] = BG
                 cam_h = int((wh - bar_h) * 0.40)
                 cols, rows, tw, th_ = grid_layout(len(cams), ww, cam_h, W / H)
                 gx = (ww - cols * tw) // 2
@@ -1170,8 +1210,20 @@ def main():
                     info = f"* REC {time.time() - rec['t0']:.0f}s *   " + info
                     col = (80, 80, 255)
                 put(canvas, f"[{st['upd_hz']:.0f} Hz] " + info, (10, blh), bf, col, bth)      # [ ] = 각도 계산 횟수/초
+                t_draw = time.time()
                 cv2.imshow(win, canvas)
                 st["canvas_size"] = (canvas.shape[1] // 2 * 2, canvas.shape[0] // 2 * 2)
+                if args.timing:
+                    tim.setdefault("render", []).append((t_draw - st["t_render"], time.time() - t_draw))
+                    if tim.get("prof_n", 0) < 80:
+                        tim["prof"].disable()
+                        tim["prof_n"] = tim.get("prof_n", 0) + 1
+                        if tim["prof_n"] == 80:
+                            import io
+                            import pstats
+                            s_ = io.StringIO()
+                            pstats.Stats(tim["prof"], stream=s_).sort_stats("cumulative").print_stats(45)
+                            (RESULT_DIR / "render_profile.txt").write_text(s_.getvalue(), encoding="utf-8")
 
                 if rec:
                     fr = canvas if canvas.shape[1::-1] == rec["size"] else cv2.resize(canvas, rec["size"])

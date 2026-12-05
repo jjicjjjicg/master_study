@@ -112,6 +112,7 @@ def _child(serial, W, H, fps, depth_wh, job, conn):
     from step2_marker_check import analyze, draw_workspace, fast_tile
 
     cfg = dict(job["cfg"])
+    cfg["reuse"] = True                    # 화면 크기 마스크를 다시 씀 (analyze 참고)
     tracks = {}
     view = dict(mode="dim", size=None, fps=15.0)
     st = dict(t_tile=0.0, seq=0, stop=False, writer=None)
@@ -134,7 +135,9 @@ def _child(serial, W, H, fps, depth_wh, job, conn):
                         conn.send(("rec_done", dict(frames=n_, dropped=d_)))
                     if msg[1]:
                         st["writer"] = _FrameWriter(msg[1]["dir"], c, fps, msg[1].get("depth_every", 1))
+            t_a0 = time.time()
             res = analyze(c, it, job["ranges"], job["on"], cfg, tracks)
+            t_a1 = time.time()
             light = {k: dict(blobs=r["blobs"], extra=r["extra"]) for k, r in res.items()}
             if st["writer"] is not None:
                 st["writer"].put(it, res)
@@ -145,7 +148,10 @@ def _child(serial, W, H, fps, depth_wh, job, conn):
                 tile = fast_tile(it["color"], res, view["mode"], tuple(view["size"]))
                 draw_workspace(tile, job.get("ws_pts"), view["size"][0] / float(W))
             st["seq"] += 1
-            conn.send(("frame", dict(seq=st["seq"], ts_ms=it["ts_ms"], t=it["t"], fps=c.fps_val), light, tile))
+            t_a2 = time.time()
+            conn.send(("frame", dict(seq=st["seq"], ts_ms=it["ts_ms"], t=it["t"], fps=c.fps_val, t_done=t_a2,
+                                     dbg=(t_a0 - it["t"], t_a1 - t_a0, t_a2 - t_a1, st.get("send_ms", 0.0))), light, tile))
+            st["send_ms"] = time.time() - t_a2
         except (EOFError, BrokenPipeError, OSError):
             st["stop"] = True                      # 부모가 끝남
         except Exception as e:
@@ -227,6 +233,8 @@ class ProcCamera:
                     self._tile = tile
                 self.fps_val = meta["fps"]
                 self.latest = dict(seq=meta["seq"], ts_ms=meta["ts_ms"], t=meta["t"], tile=self._tile,
+                                   t_done=meta.get("t_done", meta["t"]), t_recv=time.time(),      # (시간 재기용) 분석 끝난 시각, 받은 시각
+                                   dbg=meta.get("dbg"),
                                    result=dict(res=res, band=[], bmask=None))
                 self.error = None
             elif msg[0] == "error":

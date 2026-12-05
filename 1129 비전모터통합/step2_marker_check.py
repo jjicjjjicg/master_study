@@ -236,15 +236,16 @@ def band_score(raw, sel, V):
     덩어리의 볼록 껍질을 한 픽셀 깎은 영역에서, 밝기가 그 영역의 밝은 쪽(90% 값)의 60% 에 못 미치는 픽셀의 비율.
     띠는 옆에서 보면 줄무늬(색이 끊김), 위에서 보면 동심원(색은 이어지지만 어두움)으로 보인다 → 색이 아니라 밝기로 잰다.
     2026-12-05 정지 영상: 민무늬 0~0.12, 띠 마커 0.19~0.49. 배경(검은 장갑)이 섞이지 않게 덩어리 자신의 영역만 본다."""
-    pts = np.argwhere(sel)[:, ::-1].astype(np.int32)
-    if len(pts) < 12:
+    pts = cv2.findNonZero(sel.view(np.uint8))
+    if pts is None or len(pts) < 12:
         return 0.0
     hm = np.zeros(sel.shape, np.uint8)
     cv2.fillConvexPoly(hm, cv2.convexHull(pts), 1)
     er = cv2.erode(hm, _ERODE3)
-    reg = er > 0 if int(er.sum()) >= 12 else hm > 0
-    v = V[reg].astype(np.float32)
-    dark = reg & (V < 0.6 * float(np.percentile(v, 90)))
+    reg = er > 0 if cv2.countNonZero(er) >= 12 else hm > 0
+    v = V[reg]
+    kq = int(0.9 * (len(v) - 1))
+    dark = reg & (V < 0.6 * float(np.partition(v, kq)[kq]))     # 밝은 쪽 90% 값 (np.percentile 은 작은 배열에서 느림)
     nd = int(dark.sum())
     if nd == 0:
         return 0.0
@@ -332,8 +333,22 @@ def analyze(cam, it, rngs, on, cfg, tracks):
             # 띠가 있는지는 아래에서 메우기 전 마스크(sub_raw)로 잰다 (band_score).
             sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, BAND_KERNEL)
         n, lab, cs, cents = cv2.connectedComponentsWithStats(sub)    # lab 은 잘라낸 사각형(ox, oy 시작) 좌표, cs/cents 는 전체 좌표로
+        # (2026-12-05) 화면 크기 마스크 두 장(m, acc)을 색마다 매 프레임 새로 만들면 한 프레임에 2.6 ms 가 든다 (0.9 MB × 10장).
+        # cfg["reuse"] 면 한 번 만든 것을 다시 쓰고, 직전에 칠한 부분만 지운다 (카메라 프로세스에서만 켬: 결과를 다음 프레임 전에 다 쓰는 곳).
+        buf = None
+        if cfg.get("reuse"):
+            buf = cfg.setdefault("_mbuf", {}).get(k)
+            if buf is None or buf["m"].shape != (Hh, Ww):
+                buf = cfg["_mbuf"][k] = dict(m=np.zeros((Hh, Ww), np.uint8), acc=np.zeros((Hh, Ww), np.uint8), mb=None, ab=[])
         if full:
             m = mc
+        elif buf is not None:
+            m = buf["m"]
+            if buf["mb"] is not None:
+                y0_, y1_, x0_, x1_ = buf["mb"]
+                m[y0_:y1_, x0_:x1_] = 0
+            m[by:by1, bx:bx1] = mc
+            buf["mb"] = (by, by1, bx, bx1)
         else:
             m = np.zeros((Hh, Ww), np.uint8)
             m[by:by1, bx:bx1] = mc
@@ -459,12 +474,12 @@ def analyze(cam, it, rngs, on, cfg, tracks):
                     rejected.append(b)
             rejected += [b for b in loose if id(b) not in got_b]
             keep.sort(key=lambda b: (b["held"] > 0, -b["area"]))
-            if cfg.get("band"):                             # 채택된 마커마다 '검은 띠' 점수 (트랙마다 최근 몇 프레임을 평활 → 한 프레임 튀는 값 제거)
+            if cfg.get("band") and k not in cfg.get("band_skip", ()):   # 채택된 마커마다 '검은 띠' 점수 (손등 마커 색은 안 잼)
                 for t in tr:
                     b = t["b"]
                     if b is None or b.get("lab") is None or not t["conf"]:
                         continue
-                    if "band" in t and (t["age"] & 1):          # 띠 점수는 트랙마다 두 프레임에 한 번만 다시 잼 (계산 시간 절반. 평활값은 매 프레임 전달)
+                    if "band" in t and (t["age"] % 3):          # 띠 점수는 트랙마다 세 프레임에 한 번만 다시 잼 (평활값은 매 프레임 전달)
                         b["band"] = round(t["band"], 3)
                         continue
                     x, y, w, h = cs[b["lab"], :4].tolist()
@@ -472,11 +487,19 @@ def analyze(cam, it, rngs, on, cfg, tracks):
                                       it["hsv"][y:y + h, x:x + w, 2])
                     t["band"] = raw_ if "band" not in t else 0.5 * t["band"] + 0.5 * raw_
                     b["band"] = round(t["band"], 3)
-            acc = np.zeros(m.shape, np.uint8)               # 채택된 덩어리만 (bbox 안에서만 칠함)
+            if buf is not None:                              # 채택된 덩어리만 (bbox 안에서만 칠함). 직전에 칠한 bbox 만 지우고 다시 씀
+                acc = buf["acc"]
+                for (y, h, x, w) in buf["ab"]:
+                    acc[y:y + h, x:x + w] = 0
+                buf["ab"] = []
+            else:
+                acc = np.zeros(m.shape, np.uint8)
             for b in keep:
                 if b["lab"] is not None:
                     x, y, w, h = cs[b["lab"], :4]
                     acc[y:y + h, x:x + w][lab[y - oy:y - oy + h, x - ox:x - ox + w] == b["lab"]] = 255
+                    if buf is not None:
+                        buf["ab"].append((int(y), int(h), int(x), int(w)))
         else:
             keep = [dict(x=float(cents[i][0]), y=float(cents[i][1]), area=int(areas[i]), z=None, d=None,
                          lab=int(i), held=0) for i in idx]

@@ -156,6 +156,9 @@ DEPTH_SHIFT = {"ref": -1.5}
 #  처음 손가락을 잡을 때만 쓰고 그 뒤엔 광선(직전 위치 근처)으로만 씀.  D435IF 는 아직 측정 안 함)
 
 
+_TRIU = {}
+
+
 def fuse(obs, max_gap=5.0, zmax=900.0, depth_cams=("ref",), shift=None):
     """obs: [dict(cam=카메라 이름, p=depth 로 구한 3D 또는 None, o=광선 원점, d=광선 단위 방향, weak=동그랗지 않음)]
            (모두 같은 기준 좌표계, 한 손·한 색)
@@ -166,18 +169,46 @@ def fuse(obs, max_gap=5.0, zmax=900.0, depth_cams=("ref",), shift=None):
              depth 는 거의 안 봄 (작은 구의 depth 가 부정확해서). 간격이 작은 것부터 1:1."""
     shift = DEPTH_SHIFT if shift is None else shift
     cands = []
-    for i in range(len(obs)):
-        for j in range(i + 1, len(obs)):
-            if obs[i]["cam"] == obs[j]["cam"]:
-                continue
-            X, gap = triangulate(obs[i]["o"], obs[i]["d"], obs[j]["o"], obs[j]["d"])
-            if X is None or gap > max_gap or _norm(X) > zmax:
-                continue
-            dd = 0.0                                   # 믿을 만한 depth 와 크게 다르면 약간 벌점 (동률 깨기용)
-            for o in (obs[i], obs[j]):
-                if o.get("p") is not None and o["cam"] in depth_cams:
-                    dd += min(float(_norm(o["p"] + o["d"] * shift.get(o["cam"], MARKER_R_MM) - X)), 60.0)
-            cands.append((gap + 0.05 * dd, i, j, X))
+    n_ = len(obs)
+    n_cams = 0
+    if n_ >= 2:
+        # (2026-12-05) 모든 '다른 카메라끼리의 짝'을 한꺼번에 삼각측량 (triangulate 와 같은 식). 짝이 수십 개라 하나씩 하면 느림.
+        O = np.array([o["o"] for o in obs], float)
+        Dd = np.array([o["d"] for o in obs], float)
+        cid = {}
+        ci = np.array([cid.setdefault(o["cam"], len(cid)) for o in obs])
+        n_cams = len(cid)
+        if n_ not in _TRIU:
+            _TRIU[n_] = np.triu_indices(n_, 1)
+        ii, jj = _TRIU[n_]
+        sel = ci[ii] != ci[jj]
+        ii, jj = ii[sel], jj[sel]
+        if len(ii):
+            d1, d2 = Dd[ii], Dd[jj]
+            w = O[ii] - O[jj]
+            a = np.einsum("ij,ij->i", d1, d1)
+            b = np.einsum("ij,ij->i", d1, d2)
+            c = np.einsum("ij,ij->i", d2, d2)
+            d_ = np.einsum("ij,ij->i", d1, w)
+            e = np.einsum("ij,ij->i", d2, w)
+            den = a * c - b * b
+            okp = den >= 1e-6
+            den = np.where(okp, den, 1.0)
+            s = (b * e - c * d_) / den
+            t = (a * e - b * d_) / den
+            p1 = O[ii] + s[:, None] * d1
+            p2 = O[jj] + t[:, None] * d2
+            Xs = (p1 + p2) / 2
+            df = p1 - p2
+            gaps = np.sqrt(np.einsum("ij,ij->i", df, df))
+            okp &= (s > 0) & (t > 0) & (gaps <= max_gap) & (np.einsum("ij,ij->i", Xs, Xs) <= zmax * zmax)
+            for q in np.nonzero(okp)[0].tolist():
+                i, j, X = int(ii[q]), int(jj[q]), Xs[q]
+                dd = 0.0                               # 믿을 만한 depth 와 크게 다르면 약간 벌점 (동률 깨기용)
+                for o in (obs[i], obs[j]):
+                    if o.get("p") is not None and o["cam"] in depth_cams:
+                        dd += min(float(_norm(o["p"] + o["d"] * shift.get(o["cam"], MARKER_R_MM) - X)), 60.0)
+                cands.append((float(gaps[q]) + 0.05 * dd, i, j, X))
     cands.sort(key=lambda q: q[0])
     used, out = set(), []
     for _, i, j, X in cands:
@@ -187,10 +218,15 @@ def fuse(obs, max_gap=5.0, zmax=900.0, depth_cams=("ref",), shift=None):
         group = [i, j]
         # 카메라가 3대 이상이면: 다른 카메라의 같은 색 관측 중 이 점을 지나는 광선(max_gap 이내)을 더해서 다시 계산
         cams_in = {obs[i]["cam"], obs[j]["cam"]}
-        for q in sorted(range(len(obs)), key=lambda q: ray_dist(X, obs[q]["o"], obs[q]["d"])):
-            if q in used or obs[q]["cam"] in cams_in:
-                continue
-            if ray_dist(X, obs[q]["o"], obs[q]["d"]) <= max_gap:
+        if n_cams > 2:
+            wv = X - O                                         # 이 점과 모든 광선 사이 거리를 한꺼번에
+            wv = wv - Dd * np.einsum("ij,ij->i", wv, Dd)[:, None]
+            rd = np.sqrt(np.einsum("ij,ij->i", wv, wv))
+            for q in np.argsort(rd, kind="stable").tolist():
+                if rd[q] > max_gap:
+                    break
+                if q in used or obs[q]["cam"] in cams_in:
+                    continue
                 group.append(q)
                 used.add(q)
                 cams_in.add(obs[q]["cam"])
