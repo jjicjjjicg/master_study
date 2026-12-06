@@ -43,6 +43,7 @@ bilateral_sd.py — 양방향 가상 스프링-댐퍼 (새로 쓴 단순한 제�
 """
 
 import argparse
+import collections
 import csv
 import importlib.util
 import json
@@ -802,7 +803,9 @@ def old_span(glove, finger):
 
 
 PAY_MARGIN = 40.0       # deg  풀기 여유
-CAL_PAY_EXT, CAL_PAY_FLEX = 0.2, 0.3        # N  보정 중 반대쪽 풀기 지령 (기존 sweep 과 같은 값). --pay-ext / --pay-flex 로 바꿀 수 있음
+CAL_PAY_EXT, CAL_PAY_FLEX = 0.0, 0.35       # N  보정 중 반대쪽 풀기 지령. --pay-ext / --pay-flex 로 바꿀 수 있음
+# (2026-12-06 밤) 반대쪽 0 N 으로 해 보니: 굽힘은 됨 (EXT 는 손가락이 끌어내 180° 풀림, 굽힘 155°). 폄은 안 됨 — EXT 5.5 N 으로도 FLEX 스풀이
+# 80° 밖에 안 끌려 나와 163° → 117° 에서 멈춤. 그래서 EXT 는 0 N 그대로, FLEX 만 아주 약하게(0.15 N) 풀어 준다. 풀리는 양은 비전 굽힘에 묶여 있다.
 # 2026-11-30: '튀면서 과하게 풀리던' G1 검지 EXT 는 엔코더 선이 빠져 풀린 양이 0 으로 읽힌 것이었다 (풀기 한도에 닿지 않음).
 # 그때 넣은 풀기 속도 제한(500°/s)은 풀기를 150~300°/s 로 묶어 EXT 지도를 좁게 만들었다
 # (G2 검지 EXT: 제한 전 -95 → -1082°, 제한 후 248 → -170°. 이 지도로 P1 이 'EXT 보정 범위 벗어남'으로 정지).
@@ -826,6 +829,8 @@ def cmd_calib(args):
     ratio = se / max(sf, 1.0)
     travel = sf * args.travel
     st = dict(phase="takeup", t=0.0, T=0.0, rep=0, rows=[], f0=0.0, e0=0.0, sign=1.0, ebase=0.0,
+              f_zero=0.0, v_open=0.0, v_max=0.0, open_t=0.0, cap_t=0.0, residual=[], not_open=0, reps_out=[],
+              vbuf=collections.deque(maxlen=7), v=0.0, rest_t=0.0, moved=False, lead_x=0.0, e_zero=0.0, vhist=collections.deque(), v_ext0=0.0, f_ext0=0.0, hold=[], holds=[],
               msg="손가락을 편 채 힘을 빼세요 (늘어짐 감는 중)", log=[])
     global CAL_PAY_EXT, CAL_PAY_FLEX, CAL_PAY_VMAX
     if getattr(args, "pay_vmax", None):
@@ -844,6 +849,9 @@ def cmd_calib(args):
         st["t"] += dt
         ph = st["phase"]
         fN = eN = 0.0
+        if f.est.ok and (not st["vbuf"] or f.est.raw_deg != st["vbuf"][-1]):   # 비전 값: 최근 '새 표본' 7개의 중앙값 (제어 주기가 비전보다 3~4배 빨라 같은 값이 반복되므로 새 값만 넣는다)
+            st["vbuf"].append(f.est.raw_deg)
+            st["v"] = statistics.median(st["vbuf"])
         if ph == "takeup":
             fN = eN = min(T_CAL, T_CAL * st["t"] / 1.5)
             if st["t"] > 2.5 and max(abs(f.flex.vel), abs(f.ext.vel)) < 20.0:
@@ -857,36 +865,131 @@ def cmd_calib(args):
                     st["t"] = 0.8
                 else:
                     st["rep"] += 1
-                    st.update(f0=f.flex.deg, e0=f.ext.deg, T=0.0)
+                    if st["rep"] == 1:                        # 첫 회의 편 자세가 기준: FLEX 스풀 위치와 비전 각도
+                        st.update(f_zero=f.flex.deg, e_zero=f.ext.deg, v_open=st["v"])   # 편 자세 각도: 최근 새 표본 7개의 중앙값 (한 번 튄 값을 기준으로 삼지 않게)
+                    st.update(f0=f.flex.deg, e0=f.ext.deg, T=0.0, v_max=f.est.raw_deg, open_t=0.0, cap_t=0.0, moved=False)
                     go("flex", f"{st['rep']}/{args.reps}: 굽히는 중 — 힘 빼고 가만히")
         elif ph == "flex":
             st["T"] = min(args.t_cap, st["T"] + args.rate * dt)
             wound, unw = abs(f.flex.deg - st["f0"]), abs(f.ext.deg - st["e0"])
             fN = st["T"]
-            eN = -CAL_PAY_EXT if unw < ratio * wound + PAY_MARGIN else 0.0
-            if wound >= travel or st["T"] >= args.t_cap:
+            # 당기는 힘이 커질수록 반대쪽을 조금 더 세게 풀어 준다 (0.2 N 만으로는 스풀 마찰을 못 이겨, 2026-12-06 엄지는 EXT 가
+            # 전혀 안 풀려서(−2 → −4°) 모터가 4 N 으로 당겨도 10~30° 밖에 못 굽혔다). 풀리는 양은 아래 조건으로 계속 제한된다.
+            # (2026-12-06 저녁) 풀리는 양을 '비전으로 본 굽힘'에 묶는다. FLEX 가 감긴 양에만 묶었더니 (장갑이 늘어나며 FLEX 는 손가락이 움직이기
+            # 전에 수백 도 감긴다) EXT 가 손가락보다 먼저 끝까지 풀려 버렸다: 중지는 굽힘 15% 에서 EXT 가 이미 −1460°. 텐던이 늘어진 채
+            # 기록되니 '가장 덜 감긴 길이' 지도가 평평해졌다. 팽팽한 EXT 는 굽힘 1° 에 3~7° 움직였으므로 (12/06 기록) 기본 7°/° + 여유 150°.
+            lim_e = min(ratio * wound + PAY_MARGIN, args.pay_lead + args.pay_ratio * max(0.0, st["v"] - st["v_open"]))
+            if not st["moved"] and st["v"] - st["v_open"] >= args.pay_until:
+                st["moved"] = True
+            eN = -CAL_PAY_EXT if (CAL_PAY_EXT > 0 and not st["moved"] and unw < lim_e) else 0.0
+            # (2026-12-06 밤, 사용자 지시) 기본은 반대쪽 텐던 0 N: 굽히는 동안 EXT 는 지령 없이 손가락이 끌고 가게 둔다. --pay-assist 를 줄 때만 풀기 지령.
+            if f.est.ok:
+                st["v_max"] = max(st["v_max"], f.est.raw_deg)
+                if st["T"] >= args.t_cap:
+                    st["hold"].append(f.est.raw_deg)          # 최대 장력에서 버티는 동안의 굽힘 → 이 손가락의 '끝까지 굽힌 각도'
+            # (2026-12-06) 굽힘도 '스풀이 얼마나 감겼나'로 끝내지 않는다 (엄지는 텐던만 430° 감기고 손가락은 10° 굽은 채 2.4 N 에서 끝났다).
+            # 최대 장력까지 올린 뒤 --hold 초 동안 버틴다 → 실제로 얼마나 굽었는지는 비전 값(v_max)으로 기록.
+            # 스풀이 터무니없이 많이 감기면(텐던이 헛도는 경우) 안전하게 끝냄.
+            st["cap_t"] = st["cap_t"] + dt if st["T"] >= args.t_cap else 0.0
+            if st["cap_t"] >= args.hold or wound >= max(2.0 * travel, 1500.0):
                 st["sign"] = 1.0 if f.flex.deg >= st["f0"] else -1.0
+                st["T_flex_end"] = st["T"]
+                st["v_hold"] = statistics.median(st["hold"]) if len(st["hold"]) >= 10 else st["v_max"]
+                if len(st["hold"]) >= 10:
+                    st["holds"].append(st["v_hold"])
+                st["hold"] = []
                 go("flex_release", f"{st['rep']}/{args.reps}: 천천히 푸는 중")
         elif ph == "flex_release":
-            st["T"] = max(0.0, st["T"] - 0.6 * dt)
+            st["T"] = max(0.0, st["T"] - args.release * dt)
             fN = st["T"]
-            if st["T"] <= 0.0 and st["t"] > 1.0:
-                st.update(T=0.0, ebase=f.ext.deg)
+            if f.est.ok:
+                st["v_max"] = max(st["v_max"], f.est.raw_deg)
+            st["rest_t"] = st["rest_t"] + dt if st["T"] <= 0.0 else 0.0   # 두 텐던 모두 0 N 인 채로 --rest 초 쉰다
+            if st["T"] <= 0.0:
+                st["msg"] = f"{st['rep']}/{args.reps}: 두 텐던 0 N — {max(0.0, args.rest - st['rest_t']):.0f}초 뒤 폄"
+            if st["rest_t"] >= args.rest:
+                st["vhist"].clear()
+                st.update(T=0.0, ebase=f.ext.deg, open_t=0.0, cap_t=0.0, moved=False, lead_x=0.0, v_ext0=st["v"], f_ext0=st["sign"] * (f.flex.deg - st["f_zero"]))
                 go("ext", f"{st['rep']}/{args.reps}: 펴는 중 — 힘 빼고 가만히")
         elif ph == "ext":
+            # (2026-12-06 고침) 예전에는 'FLEX 스풀이 이번 회 시작 위치 근처로 돌아오면' 끝냈다. FLEX 가 덜 풀린 채 다음 회가 시작되면
+            # 그 조건이 처음부터 참이라 1.5 초(0.6 N) 만에 끝났고 (중지 2회차), FLEX 는 회마다 더 감겨 갔다 (엄지 0 → 423 → 936 → 1095°).
+            #   · FLEX 는 '첫 회의 편 자세 위치'까지 풀어 준다 (이번 회 시작 위치가 아니라). EXT 가 세게 당길수록 조금 더 세게.
+            #   · 끝내는 조건은 비전: 편 자세 근처(이번 회 굽힘 범위의 12% 안)로 0.5 초 돌아왔을 때. 못 돌아오면 최대 장력에서 2 초 더 버틴 뒤.
             st["T"] = min(args.t_cap_ext, st["T"] + args.rate * dt)
             eN = st["T"]
-            fN = -CAL_PAY_FLEX if st["sign"] * (f.flex.deg - st["f0"]) > -PAY_MARGIN else 0.0
-            back = st["sign"] * (f.flex.deg - st["f0"]) <= 0.15 * travel
-            if (back and st["t"] > 1.5) or st["T"] >= args.t_cap_ext:
+            above = st["sign"] * (f.flex.deg - st["f_zero"])
+            # FLEX 도 손가락이 펴진 만큼만 풀어 준다: 폄 시작 때의 (굽힘, FLEX 위치)와 편 자세(0, 0)를 잇는 직선보다 --pay-lead 만큼만 앞서게.
+            # (전에는 편 자세 위치까지 한 번에 풀려서, 손가락은 아직 굽어 있는데 FLEX 가 0 까지 풀렸다 → FLEX 지도가 평평)
+            left_frac = min(1.0, max(0.0, (st["v"] - st["v_open"]) / max(15.0, st["v_ext0"] - st["v_open"])))
+            floor_f = max(-PAY_MARGIN, st["f_ext0"] * left_frac - args.pay_lead - st["lead_x"])
+            # (사용자 지시) 계속 풀어 주지 않는다: 처음에만 약하게 풀어 주고, 손가락이 펴지기 시작한 것이 비전으로 확인되면 (--pay-until ° 만큼) 그 뒤로는 0 N.
+            # (2026-12-06 밤, 사용자 지시 2) '안 펴질 때만, 펴질 때까지만' 풀어 준다: 최근 0.4 초 동안 손가락이 --pay-until ° 넘게 펴졌으면 움직이는 중 → 0 N.
+            # 멈춰 있고(아직 덜 펴졌고) EXT 가 1 N 넘게 당기고 있을 때만 FLEX 를 약하게 푼다. 다시 움직이기 시작하면 바로 0 N.
+            st["vhist"].append((st["t"], st["v"]))
+            while len(st["vhist"]) > 2 and st["t"] - st["vhist"][0][0] > 0.4:
+                st["vhist"].popleft()
+            st["moved"] = (st["vhist"][0][1] - st["v"]) >= args.pay_until
+            still_bent = (st["v"] - st["v_open"]) > 0.12 * max(20.0, st.get("v_hold", st["v_max"]) - st["v_open"])
+            # (2026-12-06 밤 3) 기록을 보니 FLEX 0 N / 0.15 N 으로는 FLEX 스풀이 5~20°/s 로만 기어 나와 손가락이 6°/s 로 펴지다 시간이 끝났다
+            # (0.3 N 이상이면 1100°/s 로 헛돈다 = 그 사이에 마찰 문턱). 그래서: 마찰을 이길 만큼(0.35 N) 풀되, FLEX 가 '지금 손가락 굽힘에 맞는 위치'보다
+            # --pay-lead (기본 100° ≈ 텐던 7 mm) 넘게 앞서면 즉시 0 N. 손가락이 펴져야만 한도가 따라 내려가므로 한 번에 다 풀리지 않는다.
+            # (2026-12-06 밤 4, 엄지) FLEX 를 0 N 으로 놓아도 스풀은 마찰 때문에 그 자리에 남아 텐던이 팽팽한 채다 (엄지: 굽힘 60° 에 스풀 1100°,
+            # 그중 300~500° 는 손가락이 움직이지 않고도 풀려야 하는 '늘어난 몫'). 여유 100° 로는 그 몫을 못 풀어 EXT 5 N 까지 손가락이 안 움직였다
+            # (그 뒤 reopen 에서 FLEX 가 150° 더 풀리자 EXT 0.8 N 으로 바로 펴졌다). → EXT 가 2 N 넘게 당기는데도 손가락이 멈춰 있으면
+            # 멈춰 있는 동안만 여유를 조금씩(--pay-grow °/s) 늘린다. 움직이기 시작하면 늘리지 않는다.
+            if still_bent and not st["moved"] and st["T"] >= 2.0:
+                st["lead_x"] = min(args.pay_grow_max, st["lead_x"] + args.pay_grow * dt)
+            fN = -CAL_PAY_FLEX if (CAL_PAY_FLEX > 0 and still_bent and st["T"] >= 0.5 and above > floor_f) else 0.0
+            rom = max(20.0, st.get("v_hold", st["v_max"]) - st["v_open"])
+            opened = f.est.ok and (f.est.raw_deg - st["v_open"]) <= 0.12 * rom
+            st["open_t"] = st["open_t"] + dt if opened else 0.0
+            st["cap_t"] = st["cap_t"] + dt if st["T"] >= args.t_cap_ext else 0.0
+            # 최대 장력에서 --hold 초가 지나도 손가락이 아직 펴지고 있으면 끝내지 않는다 (최대 15 초)
+            if (st["open_t"] >= 0.5 and st["t"] > 1.5) or (st["cap_t"] >= args.hold and not st["moved"]) or st["cap_t"] >= 15.0:
+                st["T_ext_end"] = st["T"]
                 go("ext_release", f"{st['rep']}/{args.reps}: 천천히 푸는 중")
         elif ph == "ext_release":
-            st["T"] = max(0.0, st["T"] - 0.6 * dt)
+            st["T"] = max(0.0, st["T"] - args.release * dt)
             eN = st["T"]
-            if st["T"] <= 0.0 and st["t"] > 1.0:
+            st["rest_t"] = st["rest_t"] + dt if st["T"] <= 0.0 else 0.0
+            if st["T"] <= 0.0 and not args.no_home:
+                # (2026-12-06 밤 5) 0 N 으로 놓아도 두 스풀은 마찰 때문에 그 자리에 남는다: 엄지는 편 자세인데 FLEX +260~490°, EXT +400~530° 로
+                # 서로 맞당긴 채 다음 회를 시작했다 (회마다 시작 위치가 달라 '가장 덜 감긴 길이' 지도가 평평해짐).
+                # 쉬는 동안 두 스풀을 첫 회의 편 자세 위치로 되돌린다 (그 위치에 닿으면 바로 0 N).
+                if st["sign"] * (f.flex.deg - st["f_zero"]) > PAY_MARGIN:
+                    fN = -max(CAL_PAY_FLEX, 0.35)
+                if f.ext.deg - st["e_zero"] > PAY_MARGIN:
+                    eN = -0.35
+            if st["T"] <= 0.0:
+                st["msg"] = f"{st['rep']}/{args.reps}: 두 텐던 0 N — {max(0.0, args.rest - st['rest_t']):.0f}초 쉼"
+            if st["rest_t"] >= args.rest:
+                rom = max(20.0, st.get("v_hold", st["v_max"]) - st["v_open"])
+                left = (st["v"] - st["v_open"]) if f.est.ok else 0.0          # 최근 7개 중앙값 (한 번 튄 값으로 판단하지 않게)
+                st["residual"].append(round(left / rom, 2))
+                # 이번 회 결과 (비전 기준): 얼마나 굽었고, 얼마나 펴졌나
+                st["reps_out"].append(dict(rep=st["rep"], open_deg=st["v_open"], flexed_deg=st.get("v_hold", st["v_max"]), flex_amount=st.get("v_hold", st["v_max"]) - st["v_open"],
+                                           after_ext_deg=st["v"] if f.est.ok else float("nan"), left_deg=left, left_pct=100.0 * left / rom,
+                                           T_flex=st.get("T_flex_end", 0.0), T_ext=st.get("T_ext_end", 0.0)))
                 if st["rep"] >= args.reps:
                     return False
-                go("takeup", "다음 회 준비 (늘어짐 감는 중)")
+                if f.est.ok and left > 0.25 * rom:            # 덜 펴진 채로 다음 회를 시작하지 않는다
+                    st["open_t"] = 0.0
+                    go("reopen", f"손가락이 덜 펴졌습니다 ({left:.0f}° 남음) — 다른 손으로 살짝 펴 주세요")
+                else:
+                    go("relax", "다음 회 준비")
+        elif ph == "reopen":
+            # 덜 펴졌을 때: 두 텐던 모두 약하게만 잡고(FLEX 는 편 자세 위치까지 풀어 줌) 손가락이 펴질 때까지 기다린다 (최대 12 초)
+            eN = T_CAL
+            above = st["sign"] * (f.flex.deg - st["f_zero"])
+            fN = -CAL_PAY_FLEX if (CAL_PAY_FLEX > 0 and above > -PAY_MARGIN) else 0.0
+            rom = max(20.0, st.get("v_hold", st["v_max"]) - st["v_open"])
+            opened = f.est.ok and (f.est.raw_deg - st["v_open"]) <= 0.15 * rom
+            st["open_t"] = st["open_t"] + dt if opened else 0.0
+            if st["open_t"] >= 0.7 or st["t"] > 12.0:
+                if st["open_t"] < 0.7:
+                    st["not_open"] += 1
+                go("relax", "다음 회 준비")
         if CAL_PAY_VMAX:                                      # (옵션) 풀기 지령을 속도에 따라 줄임
             if fN < 0.0:
                 fN *= max(0.0, 1.0 - abs(f.flex.vel) / CAL_PAY_VMAX)
@@ -901,7 +1004,11 @@ def cmd_calib(args):
 
     def bars():
         deg = f.est.raw_deg if f.est.raw_deg == f.est.raw_deg else 0.0
+        bent = max(0.0, st["v_max"] - st["v_open"]) if st["rep"] else 0.0          # 이번 회에 굽힌 양 (비전)
+        left = (deg - st["v_open"]) if st["rep"] else 0.0                           # 지금 편 자세에서 남아 있는 굽힘
         return ([("비전 굽힘 [deg]", deg / 200.0, "#1565c0", f"{deg:.0f}"),
+                 ("이번 회 굽힌 양", bent / 200.0, "#6a1b9a", f"+{bent:.0f}°"),
+                 ("남은 굽힘", max(0.0, left) / 200.0, "#ef6c00", f"{left:.0f}°"),
                  ("FLEX 스풀", abs(f.flex.deg) / 1500.0, "#2e7d32", f"{f.flex.deg:.0f}"),
                  ("EXT 스풀", abs(f.ext.deg) / 1500.0, "#c62828", f"{f.ext.deg:.0f}"),
                  ("당기는 장력", st["T"] / max(args.t_cap, 1e-6), "#999", f"{st['T']:.1f}N")],
@@ -920,11 +1027,21 @@ def cmd_calib(args):
             w.writerow(["t", "phase", "rep", "T_pull_N", "flex_cmd_N", "ext_cmd_N", "flex_deg", "ext_deg", "flex_vel", "ext_vel", "vision_deg", "vision_ok"])
             w.writerows(st["log"])
         print("보정 기록:", lp, f"(풀기 한도: EXT 는 FLEX 가 감긴 양 × {ratio:.2f} + {PAY_MARGIN:.0f}°, 풀기 지령 EXT {CAL_PAY_EXT:g} N / FLEX {CAL_PAY_FLEX:g} N)")
+    if st["reps_out"]:
+        print("\n  비전으로 본 회차별 결과 (각도 = 관절각 합. 최대 굽힘 = 최대 장력에서 버티는 동안의 중앙값, 잠깐 튄 값은 빠짐)")
+        print("   회 | 편 자세 | 최대 굽힘 | 굽힌 양 (FLEX 최대) | 폄 뒤 | 남은 굽힘        (EXT 최대)")
+        for r_ in st["reps_out"]:
+            print(f"   {r_['rep']:2d} | {r_['open_deg']:6.0f}° | {r_['flexed_deg']:7.0f}° | {r_['flex_amount']:5.0f}°  ({r_['T_flex']:.1f} N)     | {r_['after_ext_deg']:4.0f}° |"
+                  f" {r_['left_deg']:4.0f}° = {r_['left_pct']:4.0f}%   ({r_['T_ext']:.1f} N)")
+    if st["residual"]:
+        print("" if max(st["residual"]) <= 0.25 else "  ※ 남은 굽힘이 25% 넘는 회가 있음: EXT 로 다 펴지지 않았다 (FLEX 텐던이 덜 풀렸거나 EXT 힘이 부족 → --t-cap-ext, --hold 를 키워 볼 것)")
+    if st["not_open"]:
+        print(f"  ※ 손가락이 펴지지 않은 채 다음 회로 넘어간 횟수 {st['not_open']} — 그 회의 기록은 믿기 어렵다. 다시 보정할 것.")
     rows = st["rows"]
     if rig.estop or len(rows) < 300:
         print(f"보정 실패: 기록 {len(rows)}개" + (f", 정지: {rig.estop_msg}" if rig.estop else f" ({f.est.why or '비전 확인'})"))
         return
-    out = build_map(rows, args)
+    out = build_map(rows, args, statistics.median(st["holds"]) if st["holds"] else None)
     if out is None:
         return
     if not args.sim:
@@ -936,7 +1053,7 @@ def cmd_calib(args):
           f"FLEX {out['flex_deg'][0]:.0f} → {out['flex_deg'][-1]:.0f}°,  EXT {out['ext_deg'][0]:.0f} → {out['ext_deg'][-1]:.0f}°,  표본 {len(rows)}")
     print("  굽힘/폄 사이 차이(같은 굽힘에서 스풀 각도 폭, 중앙값): FLEX %.0f°, EXT %.0f°" % (out["hyst_flex_deg"], out["hyst_ext_deg"]))
     fs_, es_ = out["flex_deg"][-1] - out["flex_deg"][0], out["ext_deg"][0] - out["ext_deg"][-1]
-    if es_ < 0.9 * fs_:
+    if es_ < 0.9 * fs_ and CAL_PAY_EXT > 0:            # 풀기 지령으로 EXT 를 풀 때만 의미가 있는 경고
         print(f"  ※ 주의: EXT 가 풀린 폭({es_:.0f}°)이 FLEX 가 감긴 폭({fs_:.0f}°)보다 작다. 이 지도로는 굽힐 때 EXT 가 손가락을 막거나 "
               "'보정 범위 벗어남' 정지가 날 수 있다. EXT 텐던이 스풀에 엉키지 않았는지 보고 다시 보정.")
     ends = [r[1] for r in st["log"] if r[1] == "ext_release"]
@@ -945,10 +1062,16 @@ def cmd_calib(args):
         print(f"  ※ 주의: 마지막 회에 EXT 로 당겨도 손가락이 다 펴지지 않았다 (굽힘 {min(last_open[-50:]):.0f}°). 장갑 착용, FLEX 텐던 걸림을 확인.")
 
 
-def build_map(rows, args):
-    """rows: (비전 각도 합, FLEX deg, EXT deg, 단계). 굽힘 구간별로 '가장 덜 감긴 쪽'(낮은 10%) 각도를 지도로."""
+def build_map(rows, args, full_deg=None):
+    """rows: (비전 각도 합, FLEX deg, EXT deg, 단계). 굽힘 구간별로 '가장 덜 감긴 쪽'(낮은 10%) 각도를 지도로.
+    full_deg: 최대 장력에서 버티는 동안의 굽힘(회차 중앙값). 주어지면 이것을 q = 1 로 쓴다.
+      (2026-12-06: 주먹을 다 쥐면 비전이 몇 초씩 큰 값으로 튄다 — 중지 150° → 240~314°, 엄지 78° → 150°. 양 끝 3% 만 버려서는
+       그 값이 q = 1 이 되어, 실제로 끝까지 굽혀도 q 가 0.5 밖에 안 됐다.)"""
     degs = sorted(r[0] for r in rows)
     lo, hi = degs[int(0.03 * len(degs))], degs[int(0.97 * len(degs))]      # 양 끝 3% 는 버림 (비전이 튄 값)
+    if full_deg is not None and full_deg - lo >= 40 and full_deg < hi:
+        hi = full_deg
+        rows = [r for r in rows if r[0] <= lo + 1.12 * (hi - lo)]           # 그보다 훨씬 큰 값은 튄 것 → 지도에서 뺌
     if hi - lo < 40:
         print(f"보정 실패: 굽힘 범위가 너무 작음 ({lo:.0f}~{hi:.0f} deg). 비전 각도가 제대로 나오는지, 손가락이 실제로 굽었는지 확인.")
         return None
@@ -988,7 +1111,7 @@ def build_map(rows, args):
         else:
             for i in range(1, len(arr)):
                 arr[i] = min(arr[i], arr[i - 1])
-    if fl[-1] - fl[0] < 100 or ex[0] - ex[-1] < 100:
+    if fl[-1] - fl[0] < 100 or ex[0] - ex[-1] < 20:    # (EXT 는 0 N 으로 끌려 나오므로 조금만 움직인다: 엄지 55°, 검지·중지 300°)
         print(f"보정 실패: 스풀 움직임이 이상함 (FLEX {fl[0]:.0f} → {fl[-1]:.0f}°: 굽힐수록 커져야 함,  EXT {ex[0]:.0f} → {ex[-1]:.0f}°: 굽힐수록 작아져야 함).\n"
               "  EXT 가 안 풀렸다면 굽히는 동안 EXT 텐던이 걸렸거나 풀기 지령이 약한 것.")
         return None
@@ -1243,11 +1366,20 @@ def main():
     common(c)
     c.add_argument("--reps", type=int, default=3, help="굽혔다 펴는 횟수")
     c.add_argument("--rate", type=float, default=0.4, help="장력을 올리는 속도 [N/s]")
-    c.add_argument("--t-cap", type=float, default=4.5, help="굽힘(FLEX) 장력 상한 [N]")
-    c.add_argument("--t-cap-ext", type=float, default=4.0, help="폄(EXT) 장력 상한 [N]")
+    c.add_argument("--t-cap", type=float, default=5.5, help="굽힘(FLEX) 최대 장력 [N] (2026-12-06: 4.5 → 5.5)")
+    c.add_argument("--t-cap-ext", type=float, default=5.5, help="폄(EXT) 최대 장력 [N] (2026-12-06: 4.0 → 5.5)")
+    c.add_argument("--pay-ratio", type=float, default=7.0, help="굽힐 때 EXT 를 풀어 주는 한도 [스풀 °/굽힘 °] (비전으로 본 굽힘에 비례)")
+    c.add_argument("--pay-lead", type=float, default=100.0, help="풀어 주는 쪽이 손가락보다 앞서도 되는 양 [스풀 °]")
+    c.add_argument("--rest", type=float, default=5.0, help="당기던 텐던을 0 N 으로 푼 뒤, 반대쪽을 당기기 전에 쉬는 시간 [s]")
+    c.add_argument("--release", type=float, default=1.5, help="당기던 텐던을 0 N 으로 푸는 속도 [N/s]")
+    c.add_argument("--pay-until", type=float, default=2.0, help="펴는 동안: 최근 0.4 초에 손가락이 이만큼 [°] 넘게 펴졌으면 '움직이는 중'으로 보고 FLEX 풀기를 끈다 (멈추면 다시 약하게 풂)")
+    c.add_argument("--pay-grow", type=float, default=150.0, help="펴는 동안 손가락이 멈춰 있으면 FLEX 풀기 여유를 늘리는 속도 [스풀 °/s]")
+    c.add_argument("--pay-grow-max", type=float, default=700.0, help="그렇게 늘리는 여유의 최대 [스풀 °]")
+    c.add_argument("--no-home", action="store_true", help="폄 뒤 쉬는 동안 두 스풀을 첫 회의 편 자세 위치로 되돌리지 않음")
+    c.add_argument("--hold", type=float, default=3.0, help="최대 장력에서 버티는 시간 [s]. 굽힘은 항상, 폄은 비전으로 다 펴진 것이 확인되면 그 전에 끝남")
     c.add_argument("--pay-vmax", type=float, default=None, help="보정 중 풀기 속도 제한 [deg/s] (기본 없음)")
-    c.add_argument("--pay-ext", type=float, default=None, help="보정 중 EXT 풀기 지령 [N] (기본 0.2). 과하게 풀리면 줄인다")
-    c.add_argument("--pay-flex", type=float, default=None, help="보정 중 FLEX 풀기 지령 [N] (기본 0.3)")
+    c.add_argument("--pay-ext", type=float, default=None, help="굽히는 동안 EXT 풀기 지령 [N] (기본 0 = 풀기 지령 없음)")
+    c.add_argument("--pay-flex", type=float, default=None, help="펴는 동안 FLEX 풀기 지령 [N] (기본 0.35). 안 펴지면 조금씩 올리고, 텐던이 늘어지면 줄인다")
     c.add_argument("--travel", type=float, default=0.8, help="FLEX 스풀이 기존 텐던 지도 스팬의 이 비율만큼 감기면 굽힘 끝")
     c.set_defaults(fn=cmd_calib)
     r = sub.add_parser("run", help="스프링-댐퍼 실행")
