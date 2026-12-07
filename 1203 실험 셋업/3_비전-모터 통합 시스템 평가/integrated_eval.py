@@ -48,10 +48,19 @@ def cmd_tension(a, _):
 
 
 # ═══════════════════════════════════════════════════════ S3 양방향 제어의 부드러움
+def partner_b(a, K):
+    """가상 상대(질량 0.25, 스프링 partner_k)의 감쇠. --partner-b 가 없으면 결합 스프링 K 와 합쳐 딱 안 출렁이는 값(임계 감쇠 × --partner-zeta).
+    (2026-12-06: 감쇠 1.0 으로는 상대가 1.5~1.7 Hz 로 출렁였다 — 중지 K 15: 상대가 1.5 초 사이에 0.38 → 0.58 → 0.23 → 0.87,
+     그 힘이 내 손가락을 다시 끌어 화면 막대가 왔다 갔다 함. 임계 감쇠는 2·sqrt((K + partner_k)·질량) = K 15 에서 4.5, K 25 에서 5.5)"""
+    if a.partner_b is not None:
+        return a.partner_b
+    return a.partner_zeta * 2.0 * ((K + a.partner_k) * 0.25) ** 0.5
+
+
 def cmd_smooth(a, _):
     sd, _V = ek._ctrl()
     func, per = ek.hold_cycle(a.c_lo, a.c_hi, a.up, a.hold, a.down, a.rest)
-    base = dict(taut_hold=False, soft_switch=0.0, pay_assist=0.0, fol_db_flex=None, enc_switch=0.0)
+    base = dict(taut_hold=False, soft_switch=0.0, pay_assist=0.0, fol_db_flex=None, enc_switch=0.0, ext_passive=False, pay_lead=0.0)
     cur = dict(sd.CTRL)                                                  # 명령줄에서 준 옵션 (--ctrl-v2 등)
 
     def protocol(ex):
@@ -62,7 +71,7 @@ def cmd_smooth(a, _):
         for i, (opt, ctrl) in enumerate(blocks):
             tag = {"base": "옵션 없음", "v2": "ctrl-v2", "cur": ""}[opt]
             if not ex.trial(f"b{i + 1:02d}_{opt}", opt, f"상대(밀면 밀림)와 연결 {tag}: 목표를 따라 굽혀서 버텼다가 천천히 펴세요", per * a.reps,
-                            gains={g: a.K for g in names}, partners={g: f"spring:{a.partner_k}:{a.c_lo}" for g in names},
+                            gains={g: ek.finger_K(a, g) for g in names}, partners={g: f"spring:{a.partner_k}:{a.c_lo}:{partner_b(a, ek.finger_K(a, g)):.2f}" for g in names},
                             target=func, info=dict(block=i + 1, opt=opt), ctrl=ctrl):
                 return
     report(ek.run_experiment("s3_smooth", a, OUT, protocol, "S3 양방향 제어의 부드러움"))
@@ -201,6 +210,8 @@ def main():
     c.add_argument("--ab", action="store_true", help="블록마다 제어 옵션을 기본 ↔ ctrl-v2 로 번갈아 (같은 착용 상태에서 비교)")
     c.add_argument("--blocks", type=int, default=2, help="블록 수 (--ab 면 기본·v2 쌍의 수)"); c.add_argument("--reps", type=int, default=4, help="블록마다 반복 횟수")
     c.add_argument("--partner-k", type=float, default=5.0, help="가상 상대의 강성 [N / 굽힘] (클수록 단단함)")
+    c.add_argument("--partner-b", type=float, default=None, help="가상 상대의 감쇠 [N·s / 굽힘] (기본: 출렁이지 않는 값을 K 에서 계산)")
+    c.add_argument("--partner-zeta", type=float, default=1.2, help="--partner-b 를 안 줄 때 감쇠비 (1 = 임계 감쇠, 클수록 느리고 묵직함)")
     c.add_argument("--c-lo", type=float, default=0.1); c.add_argument("--c-hi", type=float, default=0.6)
     c.add_argument("--up", type=float, default=2.0); c.add_argument("--hold", type=float, default=2.0); c.add_argument("--down", type=float, default=2.0); c.add_argument("--rest", type=float, default=2.0)
     c.set_defaults(fn=cmd_smooth)

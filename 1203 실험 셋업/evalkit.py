@@ -204,8 +204,16 @@ def add_run_opts(p, K=8.0):
     p.add_argument("--hand", default="H1", help="그 장갑을 낀 손의 비전 이름 (한 손이면 H1)")
     p.add_argument("--fingers", nargs="+", default=["T", "I", "M"], choices=["T", "I", "M"], help="쓸 손가락 (T 엄지, I 검지, M 중지)")
     p.add_argument("--K", type=float, default=K, help="스프링 [N / 굽힘 1.0]")
+    for _f, _n in (("T", "엄지"), ("I", "검지"), ("M", "중지")):                 # 손가락별 K (안 주면 --K). 엄지는 3.5 N 부터 움직여서 더 큰 K 가 필요하다
+        p.add_argument(f"--K-{_f}", type=float, default=None, dest=f"K_{_f}", metavar="K", help=f"{_n}만 다른 K")
     p.add_argument("--tau", type=float, default=0.05, help="B = tau × K [s]")
-    p.add_argument("--f-max", type=float, default=4.0, help="스프링-댐퍼 힘 상한 [N]")
+    p.add_argument("--vsd", action="store_true", help="새 텐던 제어 (bilateral_vsd.py: 힘 미리 더하기 + 위치 서보 + 막힘 풀기). --ctrl-v2 등 예전 옵션은 무시됨")
+    p.add_argument("--ff", type=float, default=None, help="--vsd: 움직이는 데 드는 장력 중 미리 더하는 비율 (기본 0.7, 0 = 끔)")
+    p.add_argument("--enc-q", action="store_true", help="--vsd: 굽힘을 EXT 엔코더(빠름)로 읽고 비전으로 천천히 바로잡음. EXT 는 약한 일정 장력으로 늘 팽팽하게")
+    p.add_argument("--t-sense", type=float, default=None, help="--enc-q: EXT 를 팽팽하게 두는 장력 [N] (기본 0.5)")
+    p.add_argument("--slack-flex", type=float, default=None, help="--vsd: FLEX 를 지도보다 덜 감아 두는 여유 [스풀 °] (기본 40, 0 = 여유 없음)")
+    p.add_argument("--sim2", action="store_true", help="--sim 과 같이: 장갑에서 본 마찰·문턱을 넣은 가상 손가락")
+    p.add_argument("--f-max", type=float, default=8.0, help="스프링-댐퍼 힘 상한 [N] (2026-12-06: 4 → 8. 엄지는 3.5 N 부터 굽기 시작해 6.5 N 에서 다 굽는다. 8 N = 모터 전류 1.95 A)")
     p.add_argument("--ready", type=float, default=4.0, help="시행 전 준비 시간 [s]")
     p.add_argument("--also-open", nargs="*", default=[], choices=["G1", "G2"],
                    help="안 낀 장갑의 모터 채널도 같이 열어 둠 (지령은 0). 채널 12개일 때의 제어 주기를 혼자 잴 때")
@@ -225,6 +233,14 @@ def make_classes():
         def __init__(self, args, log_path=None, name="eval"):          # noqa: SpringRun.__init__ 는 손가락 하나용
             import argparse
             self.args, self.pair = args, False
+            if getattr(args, "vsd", False) and not getattr(sd, "_vsd_on", False):
+                import bilateral_vsd
+                bilateral_vsd.install(sd, args)
+                sd._vsd_on = True
+            if getattr(args, "sim2", False) and args.sim and not getattr(sd, "_sim2_on", False):
+                import bilateral_vsd
+                bilateral_vsd.install_sim(sd)
+                sd._sim2_on = True
             extra = [g for g in (getattr(args, "also_open", None) or []) if g != args.glove]
             self.rig = sd.Rig(args, [(args.glove, args.hand)] + [(g, "--") for g in extra], fingers=list(args.fingers))
             self.rig.multi = True                                       # 손가락이 하나여도 이름을 '장갑_손가락' 으로
@@ -345,7 +361,7 @@ def make_classes():
             self.sim_human(None)
             if ctrl is not None:
                 with r.rig.lock:
-                    sd.CTRL.update(taut_hold=False, soft_switch=0.0, pay_assist=0.0, fol_db_flex=None, enc_switch=0.0)
+                    sd.CTRL.update(taut_hold=False, soft_switch=0.0, pay_assist=0.0, fol_db_flex=None, enc_switch=0.0, ext_passive=False, pay_lead=0.0)
                     sd.CTRL.update(ctrl)
             for i in range(int(a.ready), 0, -1):
                 r.msg = f"[다음: {msg}]  {i}초 뒤 시작"
@@ -396,6 +412,12 @@ def triangle(lo, hi, period):
         ph = (t % period) / period
         return lo + (hi - lo) * (2 * ph if ph < 0.5 else 2 * (1 - ph))
     return f
+
+
+def finger_K(a, name):
+    """손가락 name ('G2_T' 등) 에 쓸 K: --K-T / --K-I / --K-M 이 있으면 그 값, 없으면 --K."""
+    v = getattr(a, "K_" + str(name)[-1], None)
+    return a.K if v is None else v
 
 
 def sine(mid, amp, f, lead=1.5):

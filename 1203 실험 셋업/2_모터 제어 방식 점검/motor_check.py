@@ -131,7 +131,7 @@ def cmd_drive(args, rest):
                 dur = max(a.cycles / fr, a.min_time) + 2.0
                 ok = ex.trial(f"{label}_f{fr:g}", "single" if len(group) == 1 else "all",
                               f"손 힘을 빼세요 — 모터가 {who} 을(를) {fr:g} Hz 로 굽혔다 폅니다", dur,
-                              gains={g: a.K for g in group}, partners={g: f"sine:{a.mid}:{a.amp}:{fr}" for g in group},
+                              gains={g: ek.finger_K(a, g) for g in group}, partners={g: f"sine:{a.mid}:{a.amp}:{fr}" for g in group},
                               human=None, info=dict(freq=fr, driven=label))
                 if not ok:
                     return
