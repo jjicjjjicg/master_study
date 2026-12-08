@@ -1,0 +1,135 @@
+{
+ "experiment": "f2_ramp",
+ "start": "2026-12-08 11:44:43",
+ "sim": false,
+ "multi": true,
+ "glove": "G2",
+ "hand": "H1",
+ "fingers": [
+  "T",
+  "M"
+ ],
+ "names": [
+  "G2_T",
+  "G2_M"
+ ],
+ "note": "",
+ "args": {
+  "cmd": "ramp",
+  "glove": "G2",
+  "hand": "H1",
+  "fingers": [
+   "T",
+   "M"
+  ],
+  "K": 0.0,
+  "K_T": null,
+  "K_I": null,
+  "K_M": null,
+  "tau": 0.05,
+  "vsd": false,
+  "ff": null,
+  "enc_q": false,
+  "t_sense": null,
+  "slack_flex": null,
+  "sim2": false,
+  "f_max": 8.0,
+  "ready": 4.0,
+  "also_open": [],
+  "sim": false,
+  "no_gui": false,
+  "note": "",
+  "ctrl_v2": false,
+  "taut_hold": false,
+  "soft_switch": null,
+  "pay_assist": null,
+  "fol_db_flex": null,
+  "enc_switch": null,
+  "pay_lead": null,
+  "ext_passive": false,
+  "ext_active": false,
+  "vis_median": null,
+  "t_max": 7.0,
+  "rate": 0.5,
+  "reps": 3,
+  "top": 1.0,
+  "rest": 2.0,
+  "release": 0.4,
+  "place": 5.0,
+  "no_vision": false,
+  "down": 3.0,
+  "pay_speed": 600.0,
+  "pair": null,
+  "duration": 0.0,
+  "partner": "free",
+  "finger": "T"
+ },
+ "maps": {
+  "G2_T": {
+   "q_zero_deg": 4.1,
+   "q_full_deg": 65.6,
+   "date": "2026-12-06 21:55:23",
+   "hyst_flex_deg": 277.2,
+   "hyst_ext_deg": 251.7
+  },
+  "G2_M": {
+   "q_zero_deg": 18.9,
+   "q_full_deg": 105.8,
+   "date": "2026-12-06 20:53:25",
+   "hyst_flex_deg": 147.3,
+   "hyst_ext_deg": 281.6
+  }
+ },
+ "constants": {
+  "PERIOD": 0.008,
+  "DEADBAND": 0.02,
+  "F_RATE": 40.0,
+  "F_BLEND": 0.5,
+  "T_TAKE": 0.9,
+  "T_TAUT": 0.3,
+  "T_FOLLOW": 1.6,
+  "T_PAYOUT": 1.2,
+  "VIS_FC": 6.0,
+  "VIS_SLEW": 5.0,
+  "VIS_LATENCY": 0.03,
+  "VIS_MAX_AGE": 0.15,
+  "LEAD_S": 0.04,
+  "F_HANDOVER": 1.2,
+  "V_AGON": 1800.0,
+  "GIVE_WAY_N": 0.3
+ },
+ "ctrl": {
+  "taut_hold": false,
+  "soft_switch": 0.0,
+  "pay_assist": 0.0,
+  "fol_db_flex": null,
+  "enc_switch": 0.0,
+  "ext_passive": false,
+  "pay_lead": 0.0
+ },
+ "n_motor_channels": 4,
+ "ramp": {
+  "t_max": 7.0,
+  "rate": 0.5,
+  "reps": 3,
+  "top": 1.0,
+  "rest": 2.0,
+  "release": 0.4,
+  "down": 3.0,
+  "pay_speed": 600.0
+ },
+ "trials": [
+  {
+   "trial": "T_flex_1",
+   "cond": "flex",
+   "finger": "G2_T",
+   "rep": 1,
+   "q0": -0.06574035509013154,
+   "q_end": 1.067822629050637,
+   "flex_left_deg": null
+  }
+ ],
+ "estop": "",
+ "completed": true,
+ "loop_hz": 112.5
+}

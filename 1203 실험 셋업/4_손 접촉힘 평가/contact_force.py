@@ -10,11 +10,14 @@ contact_force.py — 단계 4: 손 접촉힘 평가 (로드셀 1개, 혼자)
                          블록 1 (cmd): K 고정, 벽 깊이를 바꿔 지령 힘을 계단으로 올렸다 내림  → 모터 지령 대 손끝 힘
                          블록 2 (K)  : 벽 깊이 고정, K 를 바꿈                              → K 대 손끝 힘
   report [폴더]          press 결과 다시 분석
+  ramp                   (2026-12-08) 힘을 뺀 손에서 FLEX → EXT 장력을 천천히 올려 손가락이 움직이기 시작하는 장력을 반복해서 잼 (로드셀 없음, 지도는 고치지 않음)
+  ramp-report [폴더]     ramp 결과 다시 분석
 
     python contact_force.py monitor --port COM4
     python contact_force.py calib --port COM4 --weights 0 50 100 200 500
     python contact_force.py press --port COM4 --glove G2 --hand H1 --finger I
     python contact_force.py press --sim --no-gui            # 하드웨어·로드셀 없이 흐름만
+    python contact_force.py ramp --glove G2 --hand H1 --fingers T I M --reps 3
 비전(start_vision.bat)을 먼저 켜고 O, 그 손가락의 길이 지도가 있어야 한다. 결과: 이 폴더의 결과/.
 """
 import argparse
@@ -376,6 +379,170 @@ def report(folder, loadcell=None):
     ek.analyze_ctrl(folder, "F1 손끝 접촉힘", groups=["힘 (K → 모터 지령)"], extra_blocks=lambda res_, d_, m_: blocks, max_plots=4)
 
 
+# ═══════════════════════════════════════════════════════ 장력 올리기 (손가락이 움직이기 시작하는 장력)
+def cmd_ramp(a, _):
+    """(2026-12-08) 힘을 뺀 손에서 FLEX → EXT 텐던 장력을 천천히 올려, 굽힘이 변하기 시작하는 장력을 손가락마다 여러 번 잰다.
+    캘리브레이션 기록(손가락당 1회)으로만 보던 값을 반복해서 재기 위한 것. 길이 지도는 읽기만 하고 고치지 않는다."""
+    a.t_max = min(a.t_max, 8.0)                                       # 8 N = 스프링-댐퍼 힘 상한과 같은 값 (모터 전류 1.95 A)
+
+    def protocol(ex):
+        r = ex.run
+        fg = r.rig.fingers
+        st = dict(g=None, side="rest", t0=0.0, boost=0.0)
+        ref = {}
+        ex.meta.update(ramp=dict(t_max=a.t_max, rate=a.rate, reps=a.reps, top=a.top, rest=a.rest, release=a.release, down=a.down, pay_speed=a.pay_speed))
+
+        def mon(run, dt):                                                 # 제어기가 정한 지령을 덮어쓴다 (스프링 꺼짐). 재는 손가락 말고는 양쪽 0 N
+            for g in r.names:
+                f = fg[g]
+                fl = ex_ = 0.0
+                if g == st["g"]:
+                    T = min(a.t_max, a.rate * (time.perf_counter() - st["t0"]))
+                    rf, re = ref.get(g, (f.flex.deg, f.ext.deg))
+                    if st["side"] == "flex":
+                        fl = T
+                    elif st["side"] == "ext":
+                        ex_ = T
+                    elif st["side"] in ("down_flex", "down_ext"):
+                        # (2026-12-08 11:26 실행) 맨 위(5.5 N)에서 한 번에 0 으로 놓았더니 늘어났던 텐던이 스풀을 되감아 중지 EXT 가 4004 °/s → 과속 정지.
+                        # 그래서 장력을 --down N/s 로 천천히 내린다.
+                        Td = max(0.0, a.t_max - a.down * (time.perf_counter() - st["t0"]))
+                        fl, ex_ = (Td, 0.0) if st["side"] == "down_flex" else (0.0, Td)
+                    elif st["side"] == "pay_flex":
+                        # FLEX 스풀은 0 N 으로 놓아도 그 자리에 남는다 → 편 자세의 자리까지 풀어 줌 (안 풀면 EXT 가 FLEX 모터를 끌고 가야 해서 폄이 무거워진다).
+                        # 같은 실행에서 중지 FLEX 는 -0.4 N 으로는 584° 에서 멈춰 버렸다 → 멈춰 있으면 힘을 조금씩 더하고(+0.6 N 까지), 풀리는 속도가 --pay-speed 에 가까워지면 힘을 줄인다.
+                        e = f.flex.deg - (rf + 5.0)
+                        if e > 0:
+                            v = max(0.0, -f.flex.vel)
+                            # (11:46 실행) 0.4 N 으로는 엄지 100 °/s, 중지 25 °/s 로만 풀려 8초 안에 못 끝났다 (엄지 332°, 중지 953° 남음) → 기본 0.9 N (v2 의 FLEX 풀기 상한과 같음), 느리면 힘을 더함
+                            st["boost"] = min(0.6, st["boost"] + 0.6 * dt) if (v < 200.0 and e > 20.0) else max(0.0, st["boost"] - 2.0 * dt)
+                            fl = -(a.release * min(1.0, e / 60.0) + st["boost"]) * max(0.0, 1.0 - v / a.pay_speed)
+                f.flex.target_N, f.ext.target_N = fl, ex_
+
+        def run_for(side, sec, msg):
+            st.update(side=side, t0=time.perf_counter())
+            t0 = time.perf_counter()
+            while time.perf_counter() - t0 < sec:
+                r.msg = f"{msg}   (남은 시간 {sec - (time.perf_counter() - t0):.0f}초)"
+                if not r.wait(0.1):
+                    return False
+            return True
+
+        def let_go(side, g):
+            """장력을 천천히 내린 뒤, FLEX 였다면 스풀을 편 자세의 자리까지 풀어 준다. EXT 는 손으로 쉽게 끌려나오므로 0 N 으로 둔다."""
+            f = fg[g]
+            if not run_for("down_" + side, a.t_max / a.down + 0.3, "장력 내리는 중 — 힘 빼고 가만히"):
+                return False
+            if side == "flex":
+                st.update(side="pay_flex", boost=0.0)
+                t0 = time.perf_counter()
+                while time.perf_counter() - t0 < 8.0 and f.flex.deg > ref[g][0] + 30.0:      # 30° 안쪽이면 다 풀린 것으로 본다 (스풀 이동량 600~1400° 에 비해 작음)
+                    r.msg = "FLEX 텐던 푸는 중 — 힘 빼고 가만히"
+                    if not r.wait(0.1):
+                        return False
+            st.update(side="rest")
+            return True
+
+        r.spring(False)
+        r.monitors[:] = [mon]
+        for left in range(int(a.place), 0, -1):
+            r.msg = f"손을 편 채 힘을 빼고 가만히 두세요 — {left}초 뒤 시작"
+            if not r.wait(1.0):
+                return
+        n, i = len(r.names) * a.reps * 2, 0
+        for g in r.names:
+            fid, f = g.split("_")[1], fg[g]
+            st.update(g=g, side="rest")
+            if not r.wait(1.5):
+                return
+            ref[g] = (f.flex.deg, f.ext.deg)                              # 편 자세에서의 스풀 각 (당기기 전)
+            for rep in range(1, a.reps + 1):
+                for side, word in (("flex", "굽히는"), ("ext", "펴는")):
+                    i += 1
+                    r.msg = f"[{i}/{n}] 다음: {ek.FNAME[fid]} {word} 쪽 — 힘 빼고 가만히"
+                    if not r.wait(a.rest):
+                        return
+                    name = f"{fid}_{side}_{rep}"
+                    q0 = f.est.q
+                    r.label(trial=name, cond=side)
+                    r.event("TRIAL_START")
+                    ok = run_for(side, a.t_max / a.rate + a.top, f"[{i}/{n}] {ek.FNAME[fid]} {word} 쪽 장력을 올리는 중 (최대 {a.t_max:g} N) — 힘 빼고 가만히")
+                    r.event("TRIAL_END")
+                    r.label(trial="", cond="")
+                    ex.trials.append(dict(trial=name, cond=side, finger=g, rep=rep, q0=q0, q_end=f.est.q, flex_left_deg=None))
+                    if not ok or not let_go(side, g):
+                        return
+                    ex.trials[-1]["flex_left_deg"] = float(f.flex.deg - ref[g][0])      # 풀고 난 뒤 FLEX 스풀이 편 자세 자리에서 얼마나 남았나 (크면 덜 풀린 것)
+        r.monitors[:] = []
+
+    _, MultiExp = ek.make_classes()
+    ex = MultiExp("f2_ramp", a, OUT)
+    if not a.sim and not a.no_vision:
+        ensure_vision(ex.run.rig)
+    folder = ex.go(protocol, "F2 손가락이 움직이기 시작하는 장력 (힘을 빼고 가만히)")
+    ramp_report(folder)
+
+
+def ramp_report(folder):
+    d, meta, names = ek.load_log(folder)
+    info = meta.get("ramp") or {}
+    rows, curves = [], []
+    for t in meta.get("trials", []):
+        g, side = t.get("finger"), t.get("cond")
+        r = d[d["trial"] == t.get("trial")]
+        if g is None or len(r) < 50:
+            continue
+        sgn = 1.0 if side == "flex" else -1.0
+        T = r[f"{g}_{side}_N"].to_numpy(float)
+        q = pd.Series(r[f"{g}_q"].to_numpy(float)).rolling(25, center=True, min_periods=1).median().to_numpy()
+        n_up = int(np.argmax(T)) + 1                                      # 올라가는 구간만 (맨 위에서 머무는 구간 제외)
+        T, q = T[:n_up], q[:n_up]
+        base = q[(T >= 0.2) & (T <= 1.0)]
+        if len(base) < 10:
+            continue
+        q0 = float(np.median(base))
+
+        def start(dq):
+            """굽힘이 처음 자세에서 dq 넘게 변한 뒤 다시 돌아오지 않는 첫 장력. 끝까지 안 변하면 NaN."""
+            below = np.where(sgn * (q - q0) <= dq)[0]
+            j = below[-1] + 1 if len(below) else 0
+            return float(T[j]) if j < len(T) else NAN
+        rows.append(dict(trial=t["trial"], finger=g.split("_")[1], side=side, rep=t.get("rep"), start_N=start(0.05), start_N_d003=start(0.03), start_N_d010=start(0.10),
+                         q0=q0, q_end=float(q[-1]), moved=float(sgn * (q[-1] - q0)), vision_ok=float((r[f"{g}_vision_ok"] == 1).mean()),
+                         flex_deg_start=float(r[f"{g}_flex_deg"].iloc[0]), ext_deg_start=float(r[f"{g}_ext_deg"].iloc[0])))
+        curves.append((g.split("_")[1], side, T, q, rows[-1]["start_N"], q0))
+    res = pd.DataFrame(rows)
+    res.to_csv(os.path.join(folder, "ramp_trials.csv"), index=False, encoding="utf-8-sig")
+    if not len(res):
+        print("분석할 시행이 없음:", folder)
+        return
+    sm = res.groupby(["finger", "side"]).agg(n=("start_N", "count"), start_mean_N=("start_N", "mean"), start_min_N=("start_N", "min"), start_max_N=("start_N", "max"),
+                                             d003_mean_N=("start_N_d003", "mean"), d010_mean_N=("start_N_d010", "mean"), moved_mean=("moved", "mean"),
+                                             vision_ok=("vision_ok", "mean")).reset_index()
+    col = {"T": "#00b894", "I": "#257de0", "M": "#f47230"}
+    fig, ax = plt.subplots(1, 2, figsize=(11, 4))
+    for fid, side, T, q, s, q0 in curves:
+        k = 0 if side == "flex" else 1
+        ax[k].plot(T, q - q0, color=col.get(fid, "0.3"), lw=1.2, alpha=0.8)
+        if s == s:
+            ax[k].plot([s], [np.interp(s, T, q - q0)], "o", ms=6, mfc="white", mec=col.get(fid, "0.3"), mew=1.5)
+    for k, name in ((0, "FLEX"), (1, "EXT")):
+        for fid in dict.fromkeys(c[0] for c in curves):
+            ax[k].plot([], [], color=col.get(fid, "0.3"), lw=2, label=fid)
+        ax[k].set_xlabel(f"{name} tension command [N]"); ax[k].set_title(f"{name} ramp ({info.get('rate', NAN):g} N/s): bend change from start"); ax[k].grid(alpha=0.3); ax[k].legend(fontsize=8)
+    ax[0].set_ylabel("bend q - q at start")
+    fig.tight_layout(); fig.savefig(os.path.join(folder, "ramp.png"), dpi=130); plt.close(fig)
+    with open(os.path.join(folder, "summary.md"), "w", encoding="utf-8") as fp:
+        fp.write(f"# F2 손가락이 움직이기 시작하는 장력\n\n{meta.get('start', '')}  장갑 {meta.get('glove')}  손가락 {' '.join(meta.get('fingers', []))}"
+                 f"{'  (가상 손가락 --sim)' if meta.get('sim') else ''}\n\n"
+                 f"장력을 {info.get('rate', NAN):g} N/s 로 {info.get('t_max', NAN):g} N 까지 올림, 손가락·방향마다 {info.get('reps', '?')}회. "
+                 "start_N = 굽힘이 처음 자세(장력 0.2~1.0 N 구간의 중앙값)에서 0.05 넘게 변한 뒤 돌아오지 않는 첫 장력. d003·d010 = 기준을 0.03, 0.10 으로 바꿨을 때. "
+                 "moved = 끝까지 올렸을 때 굽힘이 변한 양. 값이 비어 있으면 끝까지 그만큼 움직이지 않은 것.\n\n"
+                 "## 손가락·방향별\n\n" + ek.md_table(sm.round(3)) + "\n\n## 시행별\n\n" + ek.md_table(res.round(3)) + "\n\n![](ramp.png)\n")
+    print("\n" + sm.round(2).to_string(index=False))
+    print("결과:", folder)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -395,6 +562,15 @@ def main():
     c.set_defaults(fn=cmd_press)
     c = sub.add_parser("report"); c.add_argument("folder", nargs="?", default="latest"); c.add_argument("--loadcell", default=None, help="따로 기록한 로드셀 csv (unix_time_s, delta_mV)")
     c.set_defaults(fn=lambda a, r: report(ek.resolve(OUT, a.folder, "f1_"), a.loadcell))
+    c = sub.add_parser("ramp"); ek.add_run_opts(c, K=0.0)
+    c.add_argument("--t-max", type=float, default=5.5, help="올릴 최대 장력 [N] (8 까지)"); c.add_argument("--rate", type=float, default=0.5, help="장력을 올리는 빠르기 [N/s]")
+    c.add_argument("--reps", type=int, default=3, help="손가락·방향마다 반복 횟수"); c.add_argument("--top", type=float, default=1.0, help="맨 위에서 머무는 시간 [s]")
+    c.add_argument("--rest", type=float, default=2.0, help="올리기 전 쉬는 시간 [s]"); c.add_argument("--release", type=float, default=0.9, help="끝난 뒤 FLEX 텐던을 처음 자리까지 풀어 주는 힘 [N]")
+    c.add_argument("--place", type=float, default=5.0, help="시작 전 기다리는 시간 [s]"); c.add_argument("--no-vision", action="store_true", help="비전 프로그램을 같이 켜지 않음")
+    c.add_argument("--down", type=float, default=3.0, help="맨 위에서 장력을 내리는 빠르기 [N/s]"); c.add_argument("--pay-speed", type=float, default=600.0, help="FLEX 를 풀 때 스풀 속도 상한 [deg/s]")
+    c.set_defaults(fn=cmd_ramp)
+    c = sub.add_parser("ramp-report"); c.add_argument("folder", nargs="?", default="latest")
+    c.set_defaults(fn=lambda a, r: ramp_report(ek.resolve(OUT, a.folder, "f2_")))
     args = ap.parse_args()
     args.fn(args, None)
 

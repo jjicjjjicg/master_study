@@ -1,0 +1,186 @@
+{
+ "experiment": "f2_ramp",
+ "start": "2026-12-08 11:26:02",
+ "sim": false,
+ "multi": true,
+ "glove": "G2",
+ "hand": "H1",
+ "fingers": [
+  "I",
+  "M"
+ ],
+ "names": [
+  "G2_I",
+  "G2_M"
+ ],
+ "note": "",
+ "args": {
+  "cmd": "ramp",
+  "glove": "G2",
+  "hand": "H1",
+  "fingers": [
+   "I",
+   "M"
+  ],
+  "K": 0.0,
+  "K_T": null,
+  "K_I": null,
+  "K_M": null,
+  "tau": 0.05,
+  "vsd": false,
+  "ff": null,
+  "enc_q": false,
+  "t_sense": null,
+  "slack_flex": null,
+  "sim2": false,
+  "f_max": 8.0,
+  "ready": 4.0,
+  "also_open": [],
+  "sim": false,
+  "no_gui": false,
+  "note": "",
+  "ctrl_v2": false,
+  "taut_hold": false,
+  "soft_switch": null,
+  "pay_assist": null,
+  "fol_db_flex": null,
+  "enc_switch": null,
+  "pay_lead": null,
+  "ext_passive": false,
+  "ext_active": false,
+  "vis_median": null,
+  "t_max": 5.5,
+  "rate": 0.5,
+  "reps": 3,
+  "top": 1.0,
+  "rest": 2.0,
+  "release": 0.4,
+  "place": 5.0,
+  "no_vision": false,
+  "pair": null,
+  "duration": 0.0,
+  "partner": "free",
+  "finger": "I"
+ },
+ "maps": {
+  "G2_I": {
+   "q_zero_deg": -5.8,
+   "q_full_deg": 136.6,
+   "date": "2026-12-06 20:48:10",
+   "hyst_flex_deg": 153.0,
+   "hyst_ext_deg": 197.0
+  },
+  "G2_M": {
+   "q_zero_deg": 18.9,
+   "q_full_deg": 105.8,
+   "date": "2026-12-06 20:53:25",
+   "hyst_flex_deg": 147.3,
+   "hyst_ext_deg": 281.6
+  }
+ },
+ "constants": {
+  "PERIOD": 0.008,
+  "DEADBAND": 0.02,
+  "F_RATE": 40.0,
+  "F_BLEND": 0.5,
+  "T_TAKE": 0.9,
+  "T_TAUT": 0.3,
+  "T_FOLLOW": 1.6,
+  "T_PAYOUT": 1.2,
+  "VIS_FC": 6.0,
+  "VIS_SLEW": 5.0,
+  "VIS_LATENCY": 0.03,
+  "VIS_MAX_AGE": 0.15,
+  "LEAD_S": 0.04,
+  "F_HANDOVER": 1.2,
+  "V_AGON": 1800.0,
+  "GIVE_WAY_N": 0.3
+ },
+ "ctrl": {
+  "taut_hold": false,
+  "soft_switch": 0.0,
+  "pay_assist": 0.0,
+  "fol_db_flex": null,
+  "enc_switch": 0.0,
+  "ext_passive": false,
+  "pay_lead": 0.0
+ },
+ "n_motor_channels": 4,
+ "ramp": {
+  "t_max": 5.5,
+  "rate": 0.5,
+  "reps": 3,
+  "top": 1.0,
+  "rest": 2.0,
+  "release": 0.4
+ },
+ "trials": [
+  {
+   "trial": "I_flex_1",
+   "cond": "flex",
+   "finger": "G2_I",
+   "rep": 1,
+   "q0": 0.14326519113493225,
+   "q_end": 0.7650613120207479
+  },
+  {
+   "trial": "I_ext_1",
+   "cond": "ext",
+   "finger": "G2_I",
+   "rep": 1,
+   "q0": 0.7078948430581063,
+   "q_end": -0.054935510112236345
+  },
+  {
+   "trial": "I_flex_2",
+   "cond": "flex",
+   "finger": "G2_I",
+   "rep": 2,
+   "q0": 0.08672793693650263,
+   "q_end": 0.7386874866311547
+  },
+  {
+   "trial": "I_ext_2",
+   "cond": "ext",
+   "finger": "G2_I",
+   "rep": 2,
+   "q0": 0.5939829555382952,
+   "q_end": -0.05403893732240287
+  },
+  {
+   "trial": "I_flex_3",
+   "cond": "flex",
+   "finger": "G2_I",
+   "rep": 3,
+   "q0": 0.1287900039835219,
+   "q_end": 0.8261444686872562
+  },
+  {
+   "trial": "I_ext_3",
+   "cond": "ext",
+   "finger": "G2_I",
+   "rep": 3,
+   "q0": 0.7679867639097655,
+   "q_end": -0.023124551719996046
+  },
+  {
+   "trial": "M_flex_1",
+   "cond": "flex",
+   "finger": "G2_M",
+   "rep": 1,
+   "q0": -0.014107152354487642,
+   "q_end": 0.7244422448347912
+  },
+  {
+   "trial": "M_ext_1",
+   "cond": "ext",
+   "finger": "G2_M",
+   "rep": 1,
+   "q0": 0.6523823118362672,
+   "q_end": -0.007427663249320713
+  }
+ ],
+ "estop": "G2_M EXT 스풀 과속 4004 deg/s",
+ "completed": true,
+ "loop_hz": 112.1
+}
