@@ -166,6 +166,30 @@ def cmd_calib(a, _):
         print("※ R² 가 낮음: 추를 올린 자리가 매번 달랐거나, 로드셀이 흔들렸거나, 측정 범위를 넘었을 수 있음. 다시 해 볼 것.")
 
 
+# ═══════════════════════════════════════════════════════ 비전 같이 켜기
+def ensure_vision(rig):
+    """(2026-12-08) 비전 프로그램이 꺼져 있으면 같이 켠다 (1207 v2 의 run.bat 과 같은 옵션: 손등 빨강, --band)."""
+    rx = getattr(rig, "rx", None)
+
+    def alive(wait):
+        t0 = time.time()
+        while time.time() - t0 < wait:
+            cur = getattr(rx, "latest", None)
+            if cur is not None and time.time() - cur[1] < 1.0:
+                return True
+            time.sleep(0.1)
+        return False
+
+    if alive(1.5):
+        print("비전: 이미 켜져 있음")
+        return
+    ek.cmd_vision(["--back-color", "red", "--band"])
+    print("비전 창이 뜨는 중… (카메라가 켜질 때까지 기다립니다)")
+    if not alive(90.0):
+        print("※ 비전 값이 아직 안 들어옵니다. 비전 창을 확인하세요.")
+    input("비전 창에서 손을 편 채 O 를 눌러 등록한 뒤, 이 창에서 Enter ")
+
+
 # ═══════════════════════════════════════════════════════ 눌러 보기
 def cmd_press(a, _):
     a.fingers = [a.finger]
@@ -185,9 +209,35 @@ def cmd_press(a, _):
                 seq.append(("K", K, a.depth))
         seq = seq * a.reps
         ex.meta.update(press=dict(hold=a.hold, sequence=seq), loadcell_port=a.port, loadcell_calib=load_calib())
-        r.msg = "손끝을 로드셀에 대고, 손가락·손을 움직이지 마세요 (힘은 빼고 있기)"
-        if not r.wait(3.0):
-            return
+        # (2026-12-08) 3초로는 손끝을 로드셀에 올려놓기에 모자랐다 (첫 시행이 손을 옮기는 도중에 시작됨) → --place 초 동안 남은 시간을 보여 주며 기다린다
+        for left in range(int(a.place), 0, -1):
+            r.msg = f"손끝을 로드셀에 올려놓으세요 — {left}초 뒤 시작 (힘은 빼고, 손가락·손을 움직이지 않기)"
+            if not r.wait(1.0):
+                return
+        deg_ref = f.flex.deg                                              # 손끝을 올려놓은 직후의 FLEX 스풀 각 (당기기 전)
+
+        def release():
+            """(2026-12-08) 시행이 끝나면 FLEX 를 처음 자리까지 풀어 준다. FLEX 스풀은 0 N 으로 놓아도 그 자리에 남아서,
+            09:47 실행에서는 당긴 힘이 다음 시행까지 손끝에 남았다 (쉬는 구간의 손끝 힘 0 → 최대 1.9 N). 그러면 '시행 직전을 0 으로' 보는 분석이 틀어진다."""
+            if a.release <= 0:
+                return True
+
+            def mon(run, dt):
+                e = f.flex.deg - (deg_ref + 5.0)
+                f.ext.target_N = 0.0
+                f.flex.target_N = -a.release * min(1.0, e / 30.0) if e > 0 else 0.0
+            r.spring(False)
+            r.monitors[:] = [mon]
+            t0 = time.perf_counter()
+            ok = True
+            while time.perf_counter() - t0 < 4.0 and f.flex.deg > deg_ref + 8.0:
+                r.msg = "FLEX 푸는 중 — 손끝은 로드셀에 그대로"
+                if not r.wait(0.1):
+                    ok = False
+                    break
+            r.monitors[:] = []
+            return ok
+
         for i, (blk, K, depth) in enumerate(seq):
             q0 = f.est.q
             wall = min(1.1, q0 + depth)
@@ -196,9 +246,13 @@ def cmd_press(a, _):
                             gains={g: K}, partners={g: f"clamp:{wall}"}, human=(lambda t, q0=q0: q0),
                             info=dict(block=blk, K_set=K, depth=depth, q0=q0, wall=wall, F_expected=Fexp)):
                 return
+            if not release():
+                return
 
     _, MultiExp = ek.make_classes()
     ex = MultiExp("f1_press", a, OUT)
+    if not a.sim and not a.no_vision:
+        ensure_vision(ex.run.rig)
     if a.port and not a.sim:
         lc_holder["lc"] = open_loadcell(a.port, os.path.join(ex.outdir, "loadcell.csv"))
     else:
@@ -224,6 +278,7 @@ def report(folder, loadcell=None):
     tinfo = {t["trial"]: t for t in meta.get("trials", [])}
     hold = (meta.get("press") or {}).get("hold", 5.0)
     rows = []
+    b0 = [None]
     for tr in [t for t in dict.fromkeys(d["trial"]) if t]:
         r = d[d["trial"] == tr]
         if len(r) < 50:
@@ -240,13 +295,17 @@ def report(folder, loadcell=None):
                    ext_N=float(r[f"{g}_ext_N"].to_numpy(float)[pl].mean()), q=float(r[f"{g}_q"].to_numpy(float)[pl].mean()),
                    q_moved=float(r[f"{g}_q"].to_numpy(float)[pl].mean() - info.get("q0", NAN)), bend_diff=float((pq - r[f"{g}_q"].to_numpy(float))[pl].mean()),
                    vision_ok=float((r[f"{g}_vision_ok"] == 1).mean()))
-        row.update(force_mV=NAN, force_N=NAN, force_sd_N=NAN, rise_10_90_s=NAN, delay_s=NAN)
+        row.update(force_mV=NAN, force_N=NAN, force_sd_N=NAN, rise_10_90_s=NAN, delay_s=NAN, pre_N=NAN, force_abs_N=NAN)
         if L is not None and len(L) > 20:
             lt, lv = L["unix_time_s"].to_numpy(float), L["delta_mV"].to_numpy(float)
             base = lv[(lt >= ut[0] - 1.5) & (lt < ut[0] - 0.1)]
             plat = lv[(lt >= ut[pl][0]) & (lt <= ut[pl][-1])]
             if len(base) > 5 and len(plat) > 5:
                 b = float(np.median(base))
+                if b0[0] is None:
+                    b0[0] = b                                              # 첫 시행 직전 = 손끝만 올려놓은 상태
+                # pre_N = 이 시행 직전에 손끝에 남아 있던 힘 (0 에 가까워야 함), force_abs_N = 첫 시행 직전을 0 으로 본 손끝 힘
+                row.update(pre_N=float((b - b0[0]) * k), force_abs_N=float((np.mean(plat) - b0[0]) * k))
                 row.update(force_mV=float(np.mean(plat) - b), force_N=float((np.mean(plat) - b) * k), force_sd_N=float(np.std(plat) * abs(k)))
                 seg = (lt >= ut[0]) & (lt <= ut[-1])
                 x, tt = lv[seg] - b, lt[seg] - ut[0]
@@ -330,6 +389,9 @@ def main():
     c.add_argument("--depths", type=float, nargs="+", default=[0.07, 0.12, 0.17, 0.22, 0.32], help="블록 cmd: 벽을 손가락보다 얼마나 더 굽힌 곳에 둘지 (지령 = K × (깊이 − 0.02))")
     c.add_argument("--Ks", type=float, nargs="+", default=[4, 8, 12, 16], help="블록 K: K 값들"); c.add_argument("--depth", type=float, default=0.2, help="블록 K: 벽 깊이")
     c.add_argument("--hold", type=float, default=6.0, help="한 번 누르는 시간 [s] (앞 2초는 힘이 올라가는 중)"); c.add_argument("--reps", type=int, default=2)
+    c.add_argument("--no-vision", action="store_true", help="비전 프로그램을 같이 켜지 않음")
+    c.add_argument("--release", type=float, default=0.4, help="시행이 끝날 때마다 FLEX 를 처음 자리까지 풀어 주는 힘 [N] (0 = 안 함)")
+    c.add_argument("--place", type=float, default=15.0, help="0점을 잡은 뒤 손끝을 로드셀에 올려놓을 시간 [s]")
     c.set_defaults(fn=cmd_press)
     c = sub.add_parser("report"); c.add_argument("folder", nargs="?", default="latest"); c.add_argument("--loadcell", default=None, help="따로 기록한 로드셀 csv (unix_time_s, delta_mV)")
     c.set_defaults(fn=lambda a, r: report(ek.resolve(OUT, a.folder, "f1_"), a.loadcell))
