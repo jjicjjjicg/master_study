@@ -1,3 +1,6 @@
 # simulation outputs and local settings (kept local)
 sim_out/
 settings.json
+# recordings and per-person calibration maps stay on this PC (participant data)
+logs/
+maps/

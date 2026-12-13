@@ -86,6 +86,7 @@ from common_camera import FONT, HERE, RSCamera, cv2, list_devices, make_mask
 from common_camera_proc import ProcCamera
 from common_hand_geom_v2 import FINGERS, HINGE_FINGERS, HandModel, cross3, finite, fuse, side_profile, triangulate, unit
 from step1_color_sample import DATA_DIR, DRAW
+from thumb_gate import GatedHandModel           # (12-13) 엄지: 띠 점수 한두 프레임으로는 TIP-IP-MCP 순서를 안 바꿈
 from step2_marker_check import (MARKER_KEYS, analyze, colorize, draw_workspace, grid_layout, load_ranges, load_workspace,
                                 put, shape_metrics, shape_ok, workspace_mask)
 from step3_stereo_calib import CALIB_DIR, pick
@@ -300,6 +301,8 @@ def main():
                     help="뼈대 피팅(hand_fit.py, 2026-12-03 시험판): 등록한 손 뼈대를 모든 카메라 검출에 직접 맞춰 각도를 냄. 실제 카메라로는 아직 안 돌려 봄")
     ap.add_argument("--no-lock", action="store_true",
                     help="O(편 손)에서 마커 순서·치수를 등록해 잠그는 기능을 끔 (2026-12-03 추가 기능. 끄면 12-02 v2 와 같음)")
+    ap.add_argument("--no-thumb-gate", action="store_true",
+                    help="엄지 순서 문턱(thumb_gate.py) 끄기 = 12-13 이전처럼 띠 점수가 보이는 프레임에 바로 순서를 바꿈")
     ap.add_argument("--smooth", type=float, default=0.4, help="3D 떨림 줄이기 (1=끔, 작을수록 부드럽고 늦음)")
     args = ap.parse_args()
     W, H = map(int, args.res.lower().split("x"))
@@ -441,7 +444,9 @@ def main():
     else:
         to_disp = lambda X: X
         up, fwd = np.array([0, -1.0, 0]), np.array([0, 0, 1.0])
-    models = [HandModel(h["name"], smooth=args.smooth, hold=args.hold3d) for h in hands]
+    models = [GatedHandModel(h["name"], smooth=args.smooth, hold=args.hold3d) for h in hands]
+    for m_ in models:
+        m_.gate_on = not args.no_thumb_gate
     for h, m_ in zip(hands, models):
         m_.band_on = h["name"] in band_hands               # 띠가 있는 장갑을 낀 손만
     if band_use:
@@ -540,6 +545,7 @@ def main():
         out["back"] = 2 if (m.ref is None or m.ref_miss > args.hold3d) else (1 if m.ref_miss > 0 else 0)
         out["seen"] = int(out["back"] < 2 or any(v < 2 for f in FINGERS for v in out[f["key"]]))
         out["locked"] = [int(bool(m.locked(f["key"]))) for f in FINGERS]
+        out["reorder"] = [int(m.reorder_count[f["key"]]) for f in FINGERS]      # 마커 순서를 다시 매긴 횟수 (엄지가 튈 때 원인 확인용)
         out["sign"] = int(bool(m.sign_ready))
         return out
 

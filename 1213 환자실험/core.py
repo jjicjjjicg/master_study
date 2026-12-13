@@ -64,11 +64,20 @@ JOG_UP, JOG_DOWN = 1.5, 3.0        # N/s  올리는 / 내리는 빠르기
 PAY_N, PAY_SPEED = 0.9, 600.0      # FLEX 스풀을 편 자세 자리까지 풀어 주는 힘 [N], 푸는 속도 상한 [°/s]  (f2_ramp 와 같은 값)
 REL_RATE = 3.0                     # N/s  정지할 때 힘을 내리는 빠르기 (f2_ramp 에서 과속 없이 쓴 값)
 T_CAL = g2.T_CAL                   # 0.8 N  늘어짐만 감는 힘
-SPOOL_LIMIT = 4000.0               # °    스풀이 이보다 많이 돌면 정지
+# 안전 정지 기준 — 12/13 23:40 사용자 요청으로 크게 완화 (그전: 과속 4000°/s (glove_v2 값), 돈 양 4000°).  되돌리려면 두 값을 4000 으로
+OVERSPEED = 12000.0                # °/s  스풀이 이보다 빨리 돌면 정지
+SPOOL_LIMIT = 12000.0              # °    스풀이 이보다 많이 돌면 정지
 
 # 양방향 연결 설정 (화면의 슬라이더가 바꾼다)
 LINK_DEFAULT = dict(K=5.0, B=0.3, f_max=5.0, dz_on=0, dz_gain=0.7, two_way=1, on=1,
-                    q_p=0.5, auto=0, auto_lo=0.15, auto_hi=0.75, auto_period=6.0)
+                    q_p=0.5, auto=0, auto_lo=0.15, auto_hi=0.75, auto_period=6.0, v_react=1, v_k=5.0, per=0, kb={})
+# 손가락별·방향별 K, B (12/14 추가): per = 1 이면 kb[손가락] = [K1, B1, K2, B2] 를 쓴다 (없는 손가락은 위의 K, B).
+#   K1, B1 = 환자(가상 상대 모드에서는 장갑을 낀 나)가 받는 힘,  K2, B2 = 치료사(가상 상대)가 받는 힘.  두 쪽이 다르면 주고받는 힘의 크기가 달라진다.
+# 움직이는 가상 상대 (12/14 추가, v_react = 1): 가상 상대도 '손가락' 이다 — 내가 받는 스프링-댐퍼 힘의 반작용(같은 크기, 반대 방향)을 받아 움직인다 (양방향을 켰을 때).
+#   가상 손가락:  V_MASS × 가속도 = (반작용) + (자기 목표로 가려는 힘) − V_DAMP × 속도
+#   자기 목표로 가려는 힘 = v_k × (목표 굽힘 − 가상 손가락 굽힘), 최대 V_FMAX.  v_k = 0 이면 힘을 뺀 손 (나를 따라오기만 함), 크면 고집 센 상대 (예전의 고정된 가상 상대에 가까움)
+#   목표 굽힘 = 화면의 '목표' 또는 자동 왕복.  양방향을 끄면(단방향) 반작용을 받지 않는다 → 자기 목표대로만 움직인다.
+V_MASS, V_DAMP, V_FMAX = 0.05, 0.8, 4.0        # N·s²/굽힘 1, N·s/굽힘 1, N
 K_MAX, B_MAX = 30.0, 3.0
 
 # 기록 (화면 그래프용, 초당 25 개): 아래 순서의 튜플
@@ -108,6 +117,110 @@ def onset(rows, sgn):
     return T[j] if DZ_LIMIT[0] <= T[j] <= DZ_LIMIT[1] else None
 
 
+# 캘리브레이션 설정 = glove_v2 의 것 + 처음에 펴 주는 힘.
+# (2026-12-13 18:26 기록) 처음에 EXT 를 5.5 N 까지 올려 3 초 버텼더니 이미 편 손가락이 뒤로 더 젖혀졌다 (검지 +12° → −24°, 5 N 넘게 4.3 초) → 아팠다.
+# 2 N 이면 이미 다 펴진다 (검지 −4°, 중지 −6°). 그 뒤의 '펴기' 단계는 손가락이 펴지면 바로 멈추므로 그대로 둔다.
+CAL_PARAMS = list(g2.CAL_PARAMS) + [("t_pre", 2.0, "처음에 살살 펴 주는 힘 [N]")]
+V_FOLLOW = 600.0                   # °/s  지도 다듬기: 스풀이 이보다 빨리 돌면 '늘어진 줄을 헛감는 중' 으로 보고 그 표본은 버린다
+#   (2026-12-13 18:30 기록) 팽팽한 채 손가락을 따라 감길 때 150~470°/s (손가락을 1.5~2 초에 다 굽힘), 풀려 있던 줄을 헛감을 때 1000~1700°/s.
+KI_TAKE = 0.1                      # N/(°·s)  늘어짐 거두기의 적분 이득 (glove_v2 의 기본은 0). 남은 각도 10° 가 1 초 이어지면 힘 +1 N
+U_PAY = 0.3                        # N        펴는 중 FLEX 스풀을 풀어 주려고 미는 힘의 상한 (glove_v2 의 기본은 0.9)
+#   (2026-12-13 19:11, 19:14 기록) 펴기가 끝난 순간 FLEX 스풀은 지도보다 검지 117~121°, 중지 86~99° (중앙값, 약 6~8 mm) 덜 감겨 있었다
+#   → 다음에 굽힐 때 그만큼을 먼저 감아야 해서 0.25~0.5 초 늦는다 (그동안 1000~2300°/s 로 헛돈다 = 덜덜거림).
+#   까닭: EXT 는 굽히는 동안 손가락이 끌어내는 만큼만 풀린다 (모터가 미는 힘 0.2 N 이하) — 그래서 늘 팽팽하다.
+#         FLEX 는 펴는 동안 모터가 0.9 N 으로 밀어서 푼다 → 짐이 없는 스풀이 −1000~−1800°/s 로 손가락보다 앞서 풀린다 (목표보다 50~110° 더).
+#   0.3 N = 스풀이 풀리기 시작하는 마찰(glove_v2.FRIC_FLEX 0.25 N)을 겨우 넘는 힘 → 손가락이 끄는 만큼만 따라 풀리게.
+#   (kp 를 올리면 푸는 쪽도 같은 kp 를 써서 더 심해진다: 19:14 기록은 kp 약 0.1 로 역산되고, 목표보다 더 풀린 양이 4~20° → 35~50° 로 늘었다)
+#   (2026-12-13 18:31 기록, 지도 따라가기) FLEX 스풀이 지도에 못 미친 채 멈춰 있었다: 검지 72°, 중지 69° (중앙값, 약 4.6 mm), 그때 힘 1.06 / 0.95 N.
+#   까닭: 힘 = 0.015 N × (지도까지 남은 각도) 뿐이라 지도에 가까워질수록 힘이 빠진다. 그런데 지도는 1.2~1.45 N 으로 당기고 있을 때의 자리다
+#   → 그 힘을 내려면 70~90° 가 남아 있어야 한다 = 영원히 못 닿는다. 적분 = 남은 각도가 있는 동안 힘을 조금씩 더 올림 (상한 t_take 는 그대로).
+
+
+# 멈춰 있을 때 힘 빼기 (2026-12-13 바꿈). 예전(glove_v2): 멈춘 지 0.75 초가 되면 닿았든 못 닿았든 힘 0.
+#   → 18:31 기록: 지도에 67~90° 못 미친 채 힘이 빠져 그 자리에 서 있었다 (가만히 있어도 늘어짐이 남음).
+# 지금: 두 텐던이 모두 지도에 닿으면(REACH 안) 바로 푼다. 못 닿았으면 닿을 때까지 감는다.
+#   · 한쪽만 먼저 닿았으면 다른 쪽이 닿을 때까지 그 힘을 유지한다 (한쪽만 당기고 있으면 손가락이 그쪽으로 끌린다)
+#   · 상한 힘으로 당기는데도 스풀이 STALL_S 초 동안 안 돌면 '더는 못 감는 자리' 로 보고 푼다 (지도가 틀렸을 때 끝없이 당기지 않게)
+#   · 푼 뒤 손가락이 천천히 움직여 다시 REACH_AGAIN 넘게 벌어지면 다시 감는다.
+#     기준은 '힘을 다 빼고 SETTLE_S 초 지난 뒤의 남은 각도' (힘을 빼면 장갑이 되튀며 스풀이 조금 풀린다 → 그 몫까지 다시 감으려 들면 감았다 풀었다를 되풀이한다)
+#   · 힘을 뺄 때 스풀이 되풀리는 것이 '손가락이 움직였다' 로 잘못 읽혀도, 굽힘이 REST_DQ 넘게 달라지지 않았으면 다시 감지 않는다 (1 초 당겼다 놓기를 되풀이하지 않게)
+REACH, REACH_AGAIN, STALL_S, SETTLE_S, REST_DQ = 5.0, 25.0, 1.0, 0.4, 0.05      # °, °, s, s, 굽힘
+
+# 팽팽해지면 힘 낮추기 (2026-12-13 밤 추가).
+#   (20:07 기록, ki 0.1) 늘어짐은 줄었지만 손가락이 뻣뻣했다. 모터가 거의 늘 상한(1.5 N)에 붙어 있었기 때문:
+#     검지: 굽히는 동안 FLEX 가 1 N 이상인 시간 68 %, 펴는 동안 EXT 84 %, 가만히 있을 때도 EXT 59 % (두 힘이 다 0 인 시간은 25 % 뿐. 19 시대 기록은 72~82 %)
+#   까닭: 지도는 '지도 다듬기' 때 모터가 1.5 N 으로 당겨 장갑이 늘어난 자리다 (끝 구간은 그보다 더: 검지 주먹 끝 507° ← 1.5 N 으로 닿는 곳은 345~373°).
+#     → 그 자리에 가려면 늘 1.5 N 이 필요하고, 못 닿는 구간에서는 닿을 때까지 계속 1.5 N 으로 당긴다 (가만히 있어도 1~1.7 초).
+#     방향을 바꾸는 순간에는 그 1.5 N 을 손가락이 이기고 움직여야 한다 = 뻣뻣함.
+#   늘어짐(줄이 헐렁함)은 '스풀이 힘을 받는데 안 돈다' 가 되면 이미 없다. 그 뒤로 더 당기는 것은 장갑을 늘이거나 손가락을 미는 일.
+#   → 텐던마다: 상한 가까이 당기는데 스풀이 TAUT_V 보다 느린 채 TAUT_S 초 = 팽팽함 → 힘 상한을 t_hold 로 천천히(HOLD_DOWN) 내린다.
+#     스풀이 다시 CHASE_V 보다 빨리 감기면(= 손가락이 움직여 줄이 헐거워졌다) 상한을 t_take 로 되돌린다.
+#     멈춰 있을 때는 '팽팽함' 도 '닿음' 으로 쳐서 바로 힘을 뺀다 (예전에는 15°/s 아래로 1 초를 기다렸는데, 1.5 N 에서는 15~50°/s 로 계속 기어서 더 오래 걸렸다).
+#   t_hold 를 t_take 이상으로 두면 꺼진다 (= 20:07 과 같은 동작).
+T_HOLD = 0.6                       # N    팽팽해진 텐던의 힘 상한. 스풀 마찰(0.25 N)은 넘고, 손가락이 움직이기 시작하는 장력(1.5 N 이상)보다는 한참 아래
+TAUT_V, CHASE_V, TAUT_S, CHASE_S = 40.0, 120.0, 0.15, 0.05      # °/s, °/s, s, s   (팽팽한 채 손가락을 따라 감길 때 150~470°/s, 헛감을 때 1000°/s 이상)
+HOLD_DOWN, HOLD_UP = 3.0, 12.0     # N/s  상한을 내리는 / 되돌리는 빠르기 (내릴 때 천천히: 한 번에 빼면 장갑이 되튀어 줄이 헐거워진다)
+
+# 위치만 따라가기 (2026-12-13 밤 추가, follow = 1). 목표: 장갑을 안 낀 것처럼 — 텐던이 손가락에 힘을 주지 않고 그림자처럼 따라다닌다.
+#   (20:45 기록, t_hold 0.6) 멈춰 있을 때는 나아졌지만 (두 힘 0 인 시간: 검지 25 → 50 %) 움직이는 동안은 그대로였다:
+#     굽히는 동안 FLEX 1 N 이상 65 %, 펴는 동안 EXT 72 %. 방향을 바꾸거나 멈출 때마다 그 힘을 손가락이 받는다.
+#     굽히기 시작할 때는 EXT 엔코더로 읽은 굽힘이 비전보다 0.3~0.6 앞서 나가 (풀려나는 EXT 스풀을 손가락이 굽은 것으로 읽음) FLEX 가 1.5 N 으로 1400~1700°/s 로 감겼다.
+#   예전 방식의 뼈대 = '움직이는 쪽 텐던을 힘(최대 t_take)으로 당겨 지도 자리에 맞춘다' + 방향 판정. 지도는 1.5 N 으로 당긴 자리 → 늘 힘이 걸린다.
+#   새 방식 = 두 텐던 모두, 비전이 본 굽힘에서 지도가 말하는 자리보다 slack 만큼 덜 감긴 곳을 '위치'로 따라간다 (감기도 풀기도 같은 규칙, 방향 판정을 쓰지 않음).
+#     · 힘은 f_follow + 마찰 몫 까지만. 지도가 틀려 텐던이 팽팽해져도 손가락에는 f_follow 만큼만 걸린다 (데드존 0.7~3.8 N 보다 작음)
+#     · 규칙은 glove_v2 가 펴는 중 FLEX 를 풀어 주던 것과 같다: 힘 = kp × 남은 각도 − kd × 스풀 속도 + 마찰 몫
+#     · 굽힘은 비전만 쓴다 (텐던이 헐거우면 엔코더는 손가락을 모른다). 비전이 없으면 힘 0.
+#     · 지도는 약한 힘(T_LEARN)으로 다시 만들어야 한다: '겨우 팽팽한 자리' 가 기준이어야 그 앞에서 멈췄을 때 힘이 0 에 가깝다.
+#   연결 힘(양방향)은 그대로 그 위에 더해진다. 연결 힘이 당기는 텐던은 따라가기가 풀어 주지 않는다.
+EXP_LEAD = 3.0                     # s   환자 실험: 연결이 다 켜진 뒤 첫 동작 안내까지의 준비 시간
+FOLLOW = 1                         # 1 = 위치만 따라가기, 0 = 예전 방식 (힘으로 지도에 맞춤)
+F_FOLLOW = 0.8                     # N   따라가기: 감는 힘 상한 (모터 지령). '지도 다듬기' 도 이 힘으로 거둔다 → 지도 = 이 힘으로 감기는 자리. 값을 바꾸면 지도 다듬기를 다시
+REFINED = 0                        # 따라갈 지도: 0 = 캘리브레이션 지도 그대로 (굽힐 때 / 펼 때 선), 1 = '지도 다듬기' 로 만든 지도
+BR_DQ = 0.08                       #     굽힐 때 지도 ↔ 펼 때 지도: 손가락이 굽힘을 이만큼 움직이는 동안 넘어간다 (멈추면 그 자리에 머문다)
+F_PAY_ADD = 0.3                    # N   푸는 쪽은 이만큼 더 쓴다 (풀기는 손가락에 힘을 주지 않는다. 늦으면 손가락이 모터를 끌고 가야 해서 뻣뻣하다)
+SLACK = 30.0                       # °   지도보다 덜 감아 두는 여유 (약 2 mm). 굽힐 때·펼 때 스풀 자리 차이(히스테리시스)와 비전 지연을 이 안에서 받는다
+T_LEARN = 0.6                      # N   (22:40 까지) follow = 1 일 때 '지도 다듬기' 에서 거두던 힘. 지금은 f_follow 를 쓴다
+FOLLOW_LEAD = 0.04                 # s   비전 지연만큼 앞을 본다 (굽힘 + 굽힘 속도 × 이 시간)
+FOLLOW_DB = 6.0                    # °   목표에서 이 안쪽이면 힘 0 (비전 잡음 ±0.01 ≈ ±5° 에 지령이 +/− 로 뒤집히며 떨지 않게. 가상 손가락: 32 초에 424 번 뒤집힘)
+# 21:52 실제 기록 (힘 상한 0.4 N, 마찰 몫 포함) 에서 본 것과 고친 것:
+#   ① 줄이 늘어져 있었다 — 프로그램이 스스로 풀어 둔 것. '팽팽하면 목표를 내린다' 의 내린 양(off)이 손가락 하나에 숫자 하나였고 거의 되돌아오지 않아(3°/s),
+#      굽힌 자세에서 쌓인 130~200° 가 편 자세에도 그대로 적용됐다 (검지 FLEX: 편 손에서 지도 38° 인데 목표 −160°, 줄 약 13 mm 가 남음).
+#      → 내린 양을 자세(굽힘 0~1, 0.05 칸)마다 따로 둔다 (offq). 감는 쪽 텐던은 그 자세를 지나갈 때마다 조금씩 되돌린다 (OFF_FORGET) → 늘어짐이 생기면 다시 거둔다.
+#   ② 약한 힘에서는 '팽팽한 자리' 가 지도(0.6 N)보다 100~350° 아래였고 처음 몇 번 움직이는 동안 더 내려갔다 (EXT 편 손: 지도 152°, 실제 −100°). 자세마다 다르다.
+#      내린 양이 200° 에서 막혀 EXT 가 가만히 있는 시간의 56 % 를 상한 힘으로 당겼다. → 상한을 OFF_MAX 400° 로. 그래도 안 닿으면 마찰 몫만 남긴다.
+#   ③ 굽히는 동안 EXT 가 풀려나간 시간의 60~68 % 는 모터가 푼 게 아니라 손가락이 끌고 간 것 (지령 ≥ 0 인데 스풀이 풀리는 쪽으로 돎). 거기에 속도 감쇠(kd)가 끌려가는 스풀을 붙잡았다.
+#      → 끌려가는 중이면 (DRAG_V) 감지 않고 목표를 바로 그 자리로 내린다. 감쇠는 스풀 속도가 아니라 '목표 속도와의 차이' 에 건다.
+#   ④ 중지 FLEX 모터는 ±0.4 N 으로 거의 돌지 않았다 (푸는 쪽 −0.4 N 을 2 초 줘도 23° 를 못 풂: 모터 마찰이 공통 값 0.25 N 보다 크다).
+#      → 푸는 쪽으로 상한까지 미는데 안 돌면 (텐던이 막을 수 없는 방향) 그 모터의 마찰 몫을 올린다 (fadd, 최대 FADD_MAX). 감는 쪽 상한에도 같이 더한다.
+# 22:40 굽힐 때 / 펼 때 지도를 따로 쓴다 (그전까지는 둘의 가운데 선 하나만 따라갔다 — 21:51 지도 다듬기 기록에서 두 선의 차이: 검지 FLEX −36~+51°, EXT 최대 −68°, 중지 FLEX 최대 +140°).
+#   텐던마다 선이 둘: '감기는 쪽' (FLEX 는 굽힐 때, EXT 는 펼 때 — 모터가 f_follow 로 감아 닿은 자리) 과 '끌려 나가는 쪽' (FLEX 는 펼 때, EXT 는 굽힐 때 — 지령 0 으로 손가락에 끌려 나온 자리).
+#   손가락이 굽히는 쪽으로 가면 FLEX 는 감기는 선, EXT 는 끌려 나가는 선을 목표로 한다 (펴는 쪽이면 반대). 두 경우 모두 그 선보다 slack 만큼 덜 감긴 곳.
+#   힘 상한 = 지도를 만든 힘 → 목표가 늘 닿을 수 있는 자리다 (0.4 N 일 때는 0.6 N 으로 만든 지도에 못 닿아 늘 상한으로 밀고 있었다).
+# 23:10 지도 다듬기를 흐름에서 뺐다 (refined = 0 이 기본): 캘리브레이션(모터가 5.5 N 으로 굽혔다 편 기록)의 네 선을 그대로 따라간다.
+#   FLEX: 굽힐 때 flex_F / 펼 때 ext_F,  EXT: 펼 때 ext_E / 굽힐 때 flex_E.  힘 = kp × 남은 각도 (가까울수록 작다), 상한 f_follow.
+#   이 선은 5.5 N 으로 당긴 자리라 작은 힘으로는 다 닿지 못한다 (검지 다 굽힘: 캘리브레이션 FLEX 914°, 0.6 N 으로는 268°) → 닿지 못하는 동안은 상한 힘으로 당기고,
+#   스풀이 멈추면(팽팽) 그 자세의 목표를 그 자리로 내려 힘을 뺀다 (offq, 상한 900°).
+FOLLOW_TAUT_S = 0.2                # s   감는 쪽으로 상한 가까이 미는데 스풀이 이 시간 안 돌면 '여기가 팽팽한 자리'
+OFF_MAX, OFF_W, OFF_FORGET, OFF_BACK = 900.0, 0.1, 150.0, 10.0   # °, 굽힘 폭, °/굽힘 1, °   내린 양의 상한 · 한 번에 고치는 자세 폭 · 지나갈 때 되돌리는 양 · 팽팽하면 더 풀어 두는 양
+# 23:25 기록 (kp 0.1, 힘 상한 4 → 코드에서 2 N 으로 잘림): 과속은 모두 '푸는 쪽' 이었다 (−3400~−3900°/s). 감는 쪽 +2 N ↔ 푸는 쪽 −2.3 N 을 오가며 진동했고,
+#   모터가 스스로 풀려 나가는 것을 '손가락이 끌고 간다' 로 잘못 봐서 내린 양이 900° 까지 불어났다 (FLEX 스풀이 −880° 까지 풀림 = 줄 58 mm).
+#   → 푸는 힘은 PAY_MAX 까지만 (푸는 데는 마찰만 이기면 된다) / 스풀이 빠를수록 힘을 줄인다 (V_WIND, V_PAY 에서 0) /
+#     '끌려간다' 는 비전이 본 손가락도 그 방향으로 움직일 때만 / 목표는 그 텐던이 가장 풀린 자세의 지도 값보다 FLOOR_M 넘게 내려가지 않는다
+PAY_MAX, V_WIND, V_PAY, FLOOR_M = 1.2, 2500.0, 2500.0, 250.0      # N, °/s, °/s, °
+LINK_YIELD = 1.0                   # N   연결 힘이 이만큼이면 반대쪽 텐던의 따라가기는 더 이상 감지 않는다
+DRAG_V, DRAG_HELP = 60.0, 0.5      # °/s, 배율   지령이 0 이상인데 스풀이 이보다 빨리 풀리면 손가락이 끌고 가는 중 · 그동안 덜어 주는 모터 마찰의 비율
+FADD_S, FADD_RATE, FADD_MAX = 0.15, 0.5, 0.35      # s, N/s, N   푸는 쪽이 막힌 시간 · 마찰 몫을 올리는 속도 · 그 상한
+
+
+def map_ext(ys, q):
+    """지도 값. 굽힘이 0~1 을 벗어나면 끝 쪽 기울기로 이어 붙인다 (편 손은 −0.1~−0.3, 꽉 쥔 주먹은 1.1~1.3 이 나온다. 끝 값에 묶어 두면 그 구간에서 목표가 안 움직인다)."""
+    if q < 0.0:
+        return ys[0] + (ys[4] - ys[0]) / (QS[4] - QS[0]) * max(q, -0.3)
+    if q > 1.0:
+        return ys[-1] + (ys[-1] - ys[-5]) / (QS[-1] - QS[-5]) * (min(q, 1.3) - 1.0)
+    return g2.interp(ys, q)
+
+
 def _mono(arr, up):
     """FLEX 는 굽힐수록 감기고(up), EXT 는 굽힐수록 풀린다 → 그 방향으로만 변하게 다듬는다."""
     a = list(arr)
@@ -131,7 +244,9 @@ def one_map(m, learned=None):
     if m is None:
         return None
     src = learned or (m.get("free") if "one" not in m else None)
-    if src:
+    if src and "E" in src:                                   # learn_one 의 결과 (이미 곡선 하나)
+        m["one"] = dict(src, F=_mono(src["F"], True), E=_mono(src["E"], False), src="refined")
+    elif src:                                                # 12/07 형식의 자유 지도
         gap = statistics.median(a - b for a, b in zip(src["E_ext"], src["E_flex"]))
         m["one"] = dict(F=_mono(src["F"], True), E=_mono([(a + b) / 2 for a, b in zip(src["E_flex"], src["E_ext"])], False),
                         src="refined", date=src.get("date", ""), gap_E=round(gap, 1), t_take=src.get("t_take"))
@@ -140,6 +255,67 @@ def one_map(m, learned=None):
     o = m["one"]
     m["free"] = dict(F=o["F"], E_flex=o["E"], E_ext=o["E"], date=o.get("date", ""), t_take=o.get("t_take"))
     return m
+
+
+def _regrid(ys, scale):
+    """곡선을 새 굽힘 눈금(굽힘 범위가 scale 배로 넓어짐)으로 옮긴다. 옛 범위를 넘는 곳은 끝 쪽 기울기로 이어 붙인다."""
+    slope = (ys[-1] - ys[-5]) / (QS[-1] - QS[-5])
+    return [round(g2.interp(ys, q * scale) if q * scale <= 1.0 else ys[-1] + slope * (q * scale - 1.0), 1) for q in QS]
+
+
+def learn_one(rows, t_take, v_follow=V_FOLLOW):
+    """'지도 다듬기' 기록 → 지도 하나.  (dict(F, E, gap_E, scale, ...), "") 또는 (None, 이유)
+    rows: (방향, 그 방향이 된 뒤 시간, 비전 굽힘 q(자르지 않은 값), FLEX°, EXT°, FLEX 지령, EXT 지령, FLEX 속도, EXT 속도)
+      F  : FLEX 를 약한 힘으로 감는 동안의 FLEX 각도. 굽힘 구간마다 많이 감긴 쪽(75 % 지점). 헛감는 중(스풀이 v_follow 보다 빠름)인 표본은 버림
+      E  : EXT 를 같은 조건으로 감을 때의 각도와, 굽히는 동안 0 N 으로 끌려 나온 EXT 각도(중앙값)의 가운데
+    glove_v2.learn_free 와 다른 점 = scale: 스스로 굽힌 범위가 캘리브레이션(모터가 굽힌 범위)보다 넓으면 그만큼 굽힘 범위를 넓힌다.
+      (2026-12-13 18:30 기록) 검지: 모터가 5.5 N 으로 굽힌 범위 85°, 스스로 쥔 주먹은 그 1.3 배 넘음. 지도는 q = 1 에서 끝나므로 (FLEX 367°)
+      주먹을 쥐면 목표가 더 올라가지 않았다 — 약한 힘으로도 480~505° 까지 감기는 자리인데."""
+    if len(rows) < 300:
+        return None, f"기록이 너무 짧음 ({len(rows)}개)"
+    qs = sorted(r[2] for r in rows)
+    q_hi = qs[int(0.97 * (len(qs) - 1))]
+    scale = min(1.5, q_hi) if q_hi > 1.05 else 1.0
+    sel = dict(F=[(r[2] / scale, r[3]) for r in rows if r[5] >= 0.5 * t_take and abs(r[7]) <= v_follow and r[1] > 0.15],
+               E_reel=[(r[2] / scale, r[4]) for r in rows if r[6] >= 0.5 * t_take and abs(r[8]) <= v_follow and r[1] > 0.15],
+               E_drag=[(r[2] / scale, r[4]) for r in rows if r[0] == "flex" and r[1] > 0.10],
+               F_drag=[(r[2] / scale, r[3]) for r in rows if r[0] == "ext" and r[1] > 0.10])
+    name = dict(F="FLEX(굽힐 때)", E_reel="EXT(펼 때)", E_drag="EXT(굽힐 때)", F_drag="FLEX(펼 때)")
+    out, n = {}, {}
+    for k, pts in sel.items():
+        arr = []
+        for q in QS:
+            v = sorted(y for x, y in pts if abs(x - q) <= 0.04)
+            arr.append(v[int((0.5 if k in ("E_drag", "F_drag") else 0.75) * (len(v) - 1))] if len(v) >= 8 else None)
+        known = [(QS[i], v) for i, v in enumerate(arr) if v is not None]
+        n[k] = len(known)
+        if len(known) < 8:
+            if k in ("E_reel", "F_drag"):                     # 펼 때 기록이 모자라면 굽힐 때 기록만으로
+                continue
+            return None, f"기록이 모자람 ({name[k]}: 21 구간 중 {len(known)}). 편 자세부터 주먹까지 천천히 서너 번 굽혔다 펴 주세요"
+        mx, my = sum(x for x, _ in known) / len(known), sum(y for _, y in known) / len(known)
+        slope = sum((x - mx) * (y - my) for x, y in known) / max(1e-9, sum((x - mx) ** 2 for x, _ in known))
+        full = []
+        for i, q in enumerate(QS):                            # 못 가 본 구간은 가 본 구간의 기울기로 이어 붙임
+            if arr[i] is not None:
+                full.append(arr[i])
+            elif q < known[0][0]:
+                full.append(known[0][1] + slope * (q - known[0][0]))
+            elif q > known[-1][0]:
+                full.append(known[-1][1] + slope * (q - known[-1][0]))
+            else:
+                full.append(sd.interp([x for x, _ in known], [y for _, y in known], q))
+        out[k] = _mono(full, k in ("F", "F_drag"))
+    if "E_reel" in out:
+        gap = statistics.median(a - b for a, b in zip(out["E_reel"], out["E_drag"]))
+        E = [(a + b) / 2 for a, b in zip(out["E_reel"], out["E_drag"])]
+    else:
+        gap, E = None, out["E_drag"]
+    gap_f = statistics.median(a - b for a, b in zip(out["F_drag"], out["F"])) if "F_drag" in out else None
+    return dict(F=out["F"], E=_mono(E, False), gap_E=None if gap is None else round(gap, 1), scale=round(scale, 3), n=n,
+                F_drag=out.get("F_drag", out["F"]), E_reel=out.get("E_reel", out["E_drag"]), E_drag=out["E_drag"],      # 방향별 선 (따라가기가 쓴다)
+                gap_F=None if gap_f is None else round(gap_f, 1), branches="F_drag" in out and "E_reel" in out,
+                date=time.strftime("%Y-%m-%d %H:%M:%S"), t_take=t_take, v_follow=v_follow, samples=len(rows)), ""
 
 
 class Unit(g2.Unit):
@@ -165,6 +341,28 @@ class Unit(g2.Unit):
         self.F_k = 0.0                                        # 스프링-댐퍼 힘 [N] (+ 굽힘 쪽)
         self.F_dz = 0.0                                       # 그 위에 더한 데드존 보상 [N]
         self.map_now = [NAN, NAN]                             # 지금 굽힘에서 지도가 말하는 스풀 각도 (FLEX, EXT)
+        self.rest_k = None                                    # 멈춰 있을 때: None = 지도까지 감는 중, 숫자 = 힘을 빼는 배율 (1 → 0)
+        self.rest_e = None                                    # 힘을 다 빼고 가라앉은 뒤의 남은 각도 (다시 감을지 보는 기준). None = 아직 가라앉는 중
+        self.rest_t = 0.0                                     # 힘이 0 이 된 뒤 지난 시간
+        self.rest_q = None                                    # 힘을 뺀 자세의 굽힘 (그 자세 그대로면 다시 감지 않는다)
+        self.stall_t = [0.0, 0.0]                             # 상한 힘으로 당기는데 스풀이 안 돈 시간
+        self.taut = [False, False]                            # 텐던이 팽팽하다고 본 상태 (FLEX, EXT) → 힘 상한 t_hold
+        self.taut_t = [0.0, 0.0]                              # 팽팽함 / 다시 감김 조건이 이어진 시간
+        self.lim = [None, None]                               # 지금의 늘어짐 거두기 힘 상한 [N] (None = t_take)
+        self.took = [False, False]                            # 이번 주기에 이 텐던이 '거두기' 였는가
+        self.following = False                                # 이번 주기에 '위치만 따라가기' 였는가
+        self.offq = [[0.0] * len(QS), [0.0] * len(QS)]        # 따라가기: 자세(굽힘 칸)마다 목표를 내려 둔 양 [°] (FLEX, EXT). 시작할 때마다 0 에서 다시 배운다
+        self.off = [0.0, 0.0]                                 # 지금 자세에서의 그 값 (기록용)
+        self.off_t = [0.0, 0.0]                               # 감는 쪽이 막힌 시간
+        self.fadd = [0.0, 0.0]                                # 이 모터에 더 얹은 마찰 몫 [N]
+        self.fadd_t = [0.0, 0.0]                              # 푸는 쪽이 막힌 시간
+        self.drag = [False, False]                            # 손가락이 이 텐던을 끌고 가는 중
+        self.src_refined = False                              # 다듬은 지도를 따라가는 중인가 (그림용)
+        self.line = [NAN, NAN]                                # 지금 따라가는 지도 선의 값 (여유·내린 양을 빼기 전)
+        self.act = [0.0, 0.0]                                 # 지난 주기에 모터에 실제로 나간 힘 (따라가기 + 연결 힘을 섞은 뒤). 팽팽함·막힘 판단은 이것으로 한다
+        self.kb = None                                        # 이 손가락이 받는 연결 힘의 (K, B). None = 화면의 공통 값
+        self.vq, self.vqd = NAN, 0.0                          # 이 손가락과 연결된 가상 상대 손가락의 굽힘, 굽힘 속도
+        self.bw = 0.0                                         # 따라가기: 1 = 굽힐 때 지도, 0 = 펼 때 지도 (그 사이는 섞음). 편 손에서 시작하므로 0
 
     def qv_now(self):
         """비전만으로 본 굽힘 (0 = 편 자세, 1 = 끝까지). 지도가 없거나 비전이 없으면 nan."""
@@ -173,14 +371,153 @@ class Unit(g2.Unit):
             return NAN
         return (self.vis.deg - m["q_zero_deg"]) / m["q_full_deg"]
 
+    def _take(self, P, name, m, target, dt):
+        """늘어짐 거두기 (glove_v2 의 것을 바꿈): 지도 위치를 따라감. 감는 방향만, 힘은 t_take 까지.
+        ki = 0 이면 glove_v2 와 똑같다 (지도에 닿으면 힘 0 → 지도에 못 미쳐 멈춤).
+        ki > 0 이면 남은 각도가 있는 동안 힘을 더 올려 지도에 닿게 하고, 닿은 뒤에는 그 힘을 유지한다 (지도를 넘어 감기면 다시 줄인다).
+        glove_v2 는 지도에 닿는 순간 적분을 0 으로 지워서, ki 를 주면 힘이 0 ↔ 1 N 으로 오르내린다 → 여기서는 지우지 않는다."""
+        lim = self._limit(P, 0 if name == "flex" else 1, m, dt)
+        if P["ki"] <= 0.0:
+            return min(lim, super()._take(P, name, m, target, dt))
+        e = target - m.deg
+        if P["kp"] * e < lim:                                 # 남은 각도만으로 이미 상한이면 더 쌓지 않는다
+            self.I[name] = clamp(self.I[name] + P["ki"] * e * dt, 0.0, lim)
+        else:
+            self.I[name] = min(self.I[name], lim)
+        return clamp(P["kp"] * e + self.I[name] - P["kd"] * max(0.0, m.vel), 0.0, lim)
+
+    def _limit(self, P, i, m, dt):
+        """이 텐던의 늘어짐 거두기 힘 상한 [N]. 팽팽해지면 t_hold, 다시 감기기 시작하면 t_take (위의 T_HOLD 설명)."""
+        cap = P["t_take"]
+        hold = P.get("t_hold", cap)
+        self.took[i] = True
+        if not 0.0 <= hold < cap:                             # 꺼짐
+            self.taut[i], self.taut_t[i], self.lim[i] = False, 0.0, None
+            return cap
+        lim = cap if self.lim[i] is None else min(self.lim[i], cap)
+        if not self.taut[i]:
+            self.taut_t[i] = self.taut_t[i] + dt if (self.out[i] >= 0.9 * lim and abs(m.vel) < TAUT_V) else 0.0
+            if self.taut_t[i] >= TAUT_S:
+                self.taut[i], self.taut_t[i] = True, 0.0
+        else:
+            self.taut_t[i] = self.taut_t[i] + dt if m.vel > CHASE_V else 0.0
+            if self.taut_t[i] >= CHASE_S:
+                self.taut[i], self.taut_t[i] = False, 0.0
+        goal = hold if self.taut[i] else cap
+        lim = max(goal, lim - HOLD_DOWN * dt) if lim > goal else min(goal, lim + HOLD_UP * dt)
+        self.lim[i] = lim
+        return lim
+
+    def _control(self, P, dt, vis_ok):
+        """follow = 1 이면 위치만 따라가기 (위의 FOLLOW 설명). 아니면(또는 지도 다듬기 중이면) glove_v2 그대로."""
+        one = self.map.get("one") if self.map else None
+        cal = self.map if (self.map and all(k in self.map for k in ("flex_F", "ext_F", "flex_E", "ext_E"))) else None
+        ref = bool(one and (P.get("refined", 0) >= 0.5 or not cal))          # 다듬은 지도를 쓸 것인가 (아니면 캘리브레이션 지도 그대로)
+        self.following = bool(P.get("follow", 0) >= 0.5 and not self.learn and (one or cal))
+        if not self.following:
+            return super()._control(P, dt, vis_ok)
+        m, f = self.map, self.f
+        qv = (self.vis.deg - m["q_zero_deg"]) / m["q_full_deg"] if vis_ok else NAN
+        if not -0.3 <= qv <= 1.3:                             # 비전이 없거나 지도 범위를 크게 벗어남 (마커가 잘못 잡힘)
+            vis_ok, qv = False, NAN
+        self.qv = qv
+        self.prev_e = f.ext.deg
+        qdv = self.vis.dps / m["q_full_deg"] if vis_ok else 0.0
+        if vis_ok:
+            self.q = clamp(qv, -0.1, 1.15)
+        self.qd += min(1.0, dt / 0.03) * (qdv - self.qd)
+        self.w = 0.0
+        self.direction(P, dt, vis_ok)                          # 방향은 화면·통계에만 쓴다
+        self.dir_t += dt
+        self.anc = self.anc_e = None
+        if not vis_ok:                                        # 따라갈 기준이 없다 → 힘 0 (스풀은 그 자리)
+            self.tgt, self.cmd = [NAN, NAN], [0.0, 0.0]
+            f.flex.target_N = f.ext.target_N = 0.0
+            return
+        qa = qv + qdv * FOLLOW_LEAD
+        cap = clamp(P.get("f_follow", F_FOLLOW), 0.0, 5.0)
+        slack = max(0.0, P.get("slack", SLACK))
+        if abs(self.qd) > P["qd_th"]:                         # 굽히는 쪽으로 가면 굽힐 때 지도로, 펴는 쪽이면 펼 때 지도로 (움직인 만큼만 넘어간다)
+            self.bw = clamp(self.bw + self.qd * dt / BR_DQ, 0.0, 1.0)
+        bw = self.bw
+        cmd = []
+        # (모터, 마찰 몫, 감기는 쪽 선, 끌려 나가는 쪽 선, 감기는 쪽 선의 비중).  방향별 선이 없는 지도(다듬기 전·예전 지도)는 선 하나를 양쪽에 쓴다
+        lines = ((one["F"], one.get("F_drag", one["F"]), one.get("E_reel", one["E"]), one.get("E_drag", one["E"])) if ref else
+                 (cal["flex_F"], cal["ext_F"], cal["ext_E"], cal["flex_E"]))
+        for i, (mt, fr0, reel, pull, wr) in enumerate(((f.flex, g2.FRIC_FLEX, lines[0], lines[1], bw), (f.ext, g2.FRIC_EXT, lines[2], lines[3], 1.0 - bw))):
+            fr = fr0 + self.fadd[i]
+            lim = cap + self.fadd[i]                          # 감는 쪽 상한 = 지도를 만든 힘 (+ 뻑뻑한 모터 몫)
+            lim_pay = min(lim + F_PAY_ADD, PAY_MAX) + self.fadd[i]
+            line = lambda q: wr * map_ext(reel, q) + (1.0 - wr) * map_ext(pull, q)       # noqa: E731
+            self.line[i] = line(clamp(qv, -0.1, 1.15))
+            base = line(qa) - slack
+            tv = (line(qa + 0.02) - line(qa - 0.02)) / 0.04 * self.qd                    # 목표가 움직이는 속도 [°/s]
+            winding = (qdv > P["qd_th"]) if i == 0 else (qdv < -P["qd_th"])              # 이 텐던이 감기는 쪽으로 손가락이 움직이는 중
+            if winding:                                       # 지나가는 자세의 내린 양을 조금 되돌린다 (늘어짐이 남지 않게)
+                self._off_add(i, qa, -OFF_FORGET * abs(qdv) * dt)
+            e = base - self._off(i, qa) - mt.deg
+            away = (self.qd < -P["qd_th"]) if i == 0 else (self.qd > P["qd_th"])      # 비전: 손가락이 이 텐던을 끌어내는 쪽으로 움직이는 중
+            drag = away and mt.vel < -DRAG_V and ((e > 0.0) if self.drag[i] else (e > FOLLOW_DB and self.act[i] > -0.05))   # 감으려는데 풀려나간다 = 손가락이 끌고 가는 중
+            self.drag[i] = drag
+            if drag:                                          # 팽팽한 자리가 목표보다 아래 → 목표를 따라 내린다 (맞서 감지 않는다)
+                self._off_add(i, qa, e * min(1.0, dt / 0.05))
+                self.off_t[i] = 0.0
+            elif e > 0.0 and self.act[i] >= 0.8 * lim and abs(mt.vel) < TAUT_V:
+                self.off_t[i] += dt
+                if self.off_t[i] >= FOLLOW_TAUT_S:            # 팽팽한데 목표가 더 위 → 이 자세의 목표를 지금 자리보다 조금 아래로
+                    self._off_add(i, qa, e + OFF_BACK)
+                    self.off_t[i] = 0.0
+            else:
+                self.off_t[i] = 0.0
+            self.off[i] = self._off(i, qa)
+            full = self.off[i] >= OFF_MAX - 1.0               # 더 내릴 수 없다 (지도가 크게 틀림) → 팽팽해도 마찰 몫만 남긴다
+            floor = min(reel[0], pull[0]) - FLOOR_M if i == 0 else min(reel[-1], pull[-1]) - FLOOR_M      # FLEX 는 편 손, EXT 는 다 굽힌 손이 가장 풀린 자리
+            self.tgt[i] = max(base - self.off[i], floor)
+            e = self.tgt[i] - mt.deg
+            if e < -15.0 and self.act[i] <= -0.9 * lim_pay and abs(mt.vel) < TAUT_V:     # 푸는 쪽이 막힘: 텐던은 푸는 걸 막지 못한다 → 모터 마찰이 더 크다
+                self.fadd_t[i] += dt
+                if self.fadd_t[i] >= FADD_S:
+                    self.fadd[i] = min(FADD_MAX, self.fadd[i] + FADD_RATE * dt)
+                    k = 1.0 - min(1.0, dt / 0.3)              # 그동안 '팽팽하다' 로 잘못 배운 양은 지운다
+                    self.offq[i] = [v * k for v in self.offq[i]]
+            else:
+                self.fadd_t[i] = 0.0
+            e = 0.0 if abs(e) <= FOLLOW_DB else e - math.copysign(FOLLOW_DB, e)
+            c = clamp(P["kp"] * e + P["kd"] * (tv - mt.vel) + fr * math.tanh(e / g2.DB), -lim_pay, fr if full else lim)
+            if c > 0.0 and mt.vel > 0.0:                      # 빈 스풀이 헛돌며 치솟지 않게: 빠를수록 힘을 줄인다
+                c *= max(0.0, 1.0 - mt.vel / V_WIND)
+            elif c < 0.0 and mt.vel < 0.0:
+                c *= max(0.0, 1.0 + mt.vel / V_PAY)
+            cmd.append(min(c, -DRAG_HELP * fr0) if drag else c)   # 끌려가는 동안: 감지 않고, 모터 마찰의 일부를 덜어 준다 (다 덜면 혼자 풀려 버릴 수 있다)
+        self.cmd = cmd
+        f.flex.target_N, f.ext.target_N = cmd
+
+    def _off(self, i, q):
+        """이 자세에서 목표를 내려 둔 양 [°]."""
+        return g2.interp(self.offq[i], clamp(q, 0.0, 1.0))
+
+    def _off_add(self, i, q, d):
+        """자세 q 둘레(± OFF_W)의 내린 양을 d 만큼 고친다 (가까운 칸일수록 많이)."""
+        q, a = clamp(q, 0.0, 1.0), self.offq[i]
+        for k, qk in enumerate(QS):
+            w = 1.0 - abs(qk - q) / OFF_W
+            if w > 0.0:
+                a[k] = clamp(a[k] + w * d, 0.0, OFF_MAX)
+
     def map_angles(self):
         """지금 굽힘 q 에서 지도가 말하는 (FLEX, EXT) 스풀 각도."""
+        if self.following and self.line[0] == self.line[0] and self.line[1] == self.line[1]:
+            return self.line[0], self.line[1]                 # 따라가기: 지금 방향의 선
         o = self.map["one"]
         return g2.interp(o["F"], self.q), g2.interp(o["E"], self.q)
 
     def control(self, P, L, dt, vis_ok, level=0.0):
         """자유 움직임(늘어짐 거두기)은 glove_v2 그대로. 그 위에 연결 힘(스프링-댐퍼 + 데드존 보상)을 당기는 쪽 텐던 하나에 더한다."""
+        self.took = [False, False]
         self._control(P, dt, vis_ok)
+        for i in (0, 1):
+            if not self.took[i]:                              # 이번 주기에 풀어 주는 쪽이었다 → 다음에 거둘 때는 처음부터 (상한 t_take)
+                self.taut[i], self.taut_t[i], self.lim[i] = False, 0.0, None
         for i in (0, 1):                                      # 지령 변화율 제한 (glove_v2 와 같음)
             c, o = self.cmd[i], self.out[i]
             c = min(c, o + g2.SLEW_UP * dt) if abs(c) > abs(o) else (max(c, o - g2.SLEW_DOWN * dt) if c < o else min(c, o + g2.SLEW_DOWN * dt))
@@ -191,7 +528,8 @@ class Unit(g2.Unit):
             dq = q_o - self.q
             dq = 0.0 if abs(dq) <= g2.VSD_DB else dq - math.copysign(g2.VSD_DB, dq)      # 굽힘 차이 0.02 안쪽은 힘 0
             lim = min(g2.VSD_FMAX, L["f_max"])
-            Fk = clamp(level * (L["K"] * dq + L["B"] * (qd_o - self.qd)), -lim, lim)
+            K, B = self.kb or (L["K"], L["B"])
+            Fk = clamp(level * (K * dq + B * (qd_o - self.qd)), -lim, lim)
             if L["dz_on"] and Fk != 0.0:
                 w = clamp(1.0 + math.copysign(1.0, Fk) * self.qd / QD_LEAD, 0.0, 1.0)
                 add = clamp(L["dz_gain"], 0.0, 1.0) * math.tanh(abs(Fk) / F_ENG) * w * self.dz[0 if Fk > 0 else 1]
@@ -199,6 +537,17 @@ class Unit(g2.Unit):
             F = math.copysign(abs(Fk) + add, Fk)
         self.F_k, self.F_dz = Fk, math.copysign(add, Fk) if add else 0.0
         self.fv += clamp(F - self.fv, -g2.VSD_SLEW * dt, g2.VSD_SLEW * dt)
+        if self.following and abs(self.fv) > 0.05:
+            # 연결 힘과 따라가기 힘이 겹치지 않게 (23:39 기록: 가만히 있을 때 따라가기만으로 검지 FLEX 지령 중앙값 0.9 N — 연결 힘 K 5 는 굽힘 차이 0.2 에 1 N 이다)
+            #   당기는 쪽 텐던: 따라가기의 '풀기' 는 빼지 않고, '감기' 는 연결 힘이 이미 당기는 만큼 덜어 낸다 → 그 텐던의 힘 = 둘 중 큰 쪽
+            #   반대쪽 텐던  : 연결 힘에 맞서 감지 않는다 (연결 힘 LINK_YIELD 에서 감는 힘 0. 풀어 주는 것은 그대로)
+            i, a = (0 if self.fv > 0 else 1), abs(self.fv)
+            self.cmd[i] = max(0.0, self.cmd[i] - a)
+            if self.cmd[1 - i] > 0.0:
+                self.cmd[1 - i] *= clamp(1.0 - a / LINK_YIELD, 0.0, 1.0)
+        # 12/14 01:20 기록: 팽팽함(off)·막힘(fadd) 판단이 '섞기 전' 따라가기 지령을 봐서, 연결 힘이 당기는 텐던을 '푸는데 안 풀린다'(fadd 오른 주기 전부),
+        #   연결 힘에 양보해 힘을 뺀 반대쪽 텐던을 '상한까지 당겨도 안 감긴다'(중지 FLEX off 619°)로 잘못 배웠다 → 실제로 나간 힘으로 판단한다
+        self.act = [self.total(0), self.total(1)]
         self.apply()
         for i in (0, 1):
             self.quiet[i] = self.quiet[i] + dt if self.total(i) < 0.1 else 0.0
@@ -249,12 +598,15 @@ class Core:
         self.rig.safety = self.safety
         self.mode, self.msg, self.t = "idle", "대기", 0.0
         self.clock = 0.0
-        self.CP = {k: v for k, v, _ in g2.CAL_PARAMS}
+        self.CP = {k: v for k, v, _ in CAL_PARAMS}
+        self.v_follow = 2000.0 if self.sim else V_FOLLOW      # (가상 손가락은 스풀이 실제 장갑의 약 3 배 돈다: 지도 폭 1200~1600°)
         self.RP = {k: v for k, v, _ in g2.RUN_PARAMS}
+        self.RP.update(ki=KI_TAKE, u_pay=U_PAY, t_hold=T_HOLD, follow=FOLLOW, f_follow=F_FOLLOW, slack=SLACK, refined=REFINED)
         self.RP["use_free"] = 1                               # 늘 '하나의 지도'(m["free"] 자리에 넣어 둔 것)를 따라간다
         self.LP = dict(LINK_DEFAULT)
         self.active, self.learn, self.learn_rows = [], False, {}
         self.link, self.pairs, self.level, self.vis_bad = None, [], 0.0, 0.0
+        self.exp, self.exp_t = None, 0.0                      # 환자 실험 (탭 ⑤): dict(tag, cue [쥐기, 유지, 펴기, 쉬기 초], reps) / 연결이 다 켜진 뒤 지난 시간
         self.qp, self.qpd = NAN, 0.0
         self.cal, self.cal_queue, self.cal_result = None, [], ""
         self.report = ""                                      # 마지막 캘리브레이션 / 데드존 / 지도 다듬기 결과 (화면의 결과 칸)
@@ -320,13 +672,25 @@ class Core:
         if getattr(self.cfg, "no_log", False):
             return
         os.makedirs(self.log_dir, exist_ok=True)
-        self.log_path = os.path.join(self.log_dir, time.strftime(f"%Y%m%d_%H%M%S_{name}.csv"))
+        self.log_path = os.path.join(self.log_dir, time.strftime("%Y%m%d_%H%M%S") + f"_{name}.csv")
         self.log_fp = open(self.log_path, "w", newline="", encoding="utf-8-sig")
         self.log_w = csv.writer(self.log_fp)
         self.log_w.writerow(header)
+        self.save_params()
+
+    def save_params(self):
+        """기록 옆에 그때의 설정 값을 남긴다 (<기록>.params.json). 시작할 때와 끝날 때 쓴다 → 끝날 때의 값이 남는다."""
+        if not self.log_fp:
+            return
+        try:
+            with open(self.log_path[:-4] + ".params.json", "w", encoding="utf-8") as fp:
+                json.dump(dict(RP=self.RP, CP=self.CP, LP={k: v for k, v in self.LP.items() if isinstance(v, (int, float, str, bool, dict))}), fp, indent=1, ensure_ascii=False)
+        except OSError:
+            pass
 
     def close_log(self):
         if self.log_fp:
+            self.save_params()
             self.log_fp.close()
         self.log_fp = self.log_w = None
 
@@ -341,7 +705,7 @@ class Core:
     def safety(self):
         for u in self.units.values():
             for i, (m, n) in enumerate(((u.f.flex, "FLEX"), (u.f.ext, "EXT"))):
-                if abs(m.vel) > g2.OVERSPEED:
+                if abs(m.vel) > OVERSPEED:
                     return f"{u.label} {n} 스풀 과속 {abs(m.vel):.0f}°/s"
                 # 스풀이 돈 양: 0점을 잡는 단계(캘리·자유 움직임)는 0점에서부터, 0점을 안 잡는 단계(동작 확인·데드존)는 시작한 자리에서부터
                 if self.mode in ("calib", "pre", "free"):
@@ -430,7 +794,7 @@ class Core:
         out["has_mk"] = mk is not None
         for hn, fs in msg.get("hands", {}).items():
             hm = (mk or {}).get(hn)
-            H = dict(seen=True, back=None, sign=None, fingers={})
+            H = dict(seen=True, back=None, sign=None, locked=None, reorder=None, fingers={})
             for fk, js in JOINTS.items():
                 d = fs.get(fk)
                 if d is None:
@@ -447,6 +811,9 @@ class Core:
                 H["fingers"][fk] = dict(deg=tot, st=stt, names=names, est=bool(any(d.get("est", []))))
             if hm is not None:
                 H["seen"], H["back"], H["sign"] = bool(hm.get("seen", 1)), hm.get("back"), hm.get("sign")
+                if hm.get("locked") is not None:              # 손가락별: 마커 순서를 등록(O)했는가 / 순서를 다시 매긴 횟수 (vision_1213 의 FINGERS 순서 = 엄지, 검지, 중지)
+                    H["locked"] = dict(zip(("thumb", "index", "middle"), hm["locked"]))
+                    H["reorder"] = dict(zip(("thumb", "index", "middle"), hm.get("reorder", [0, 0, 0])))
             else:
                 H["seen"] = any(s < 2 for f in H["fingers"].values() for s in f["st"]) if H["fingers"] else False
             out["hands"][hn] = H
@@ -654,16 +1021,18 @@ class Core:
                 c.update(T=0.0, cap_t=0.0, rest_t=0.0, pre="pull")
                 go("pre_ext", f"{u.label}: 먼저 펴는 중 (편 자세 기준 만들기) — 힘 빼고 가만히")
         elif ph == "pre_ext":
+            t_pre = clamp(P.get("t_pre", 2.0), 0.5, max(0.5, P["t_ext"]))        # 살살: 기본 2 N 까지만, 거기서 1 초만 (예전: 5.5 N 에서 3 초)
             if c["pre"] == "pull":
-                c["T"] = min(P["t_ext"], c["T"] + P["rate"] * dt)
-                c["cap_t"] = c["cap_t"] + dt if c["T"] >= P["t_ext"] else 0.0
-                if c["cap_t"] >= P["hold"]:
+                c["T"] = min(t_pre, c["T"] + P["rate"] * dt)
+                c["cap_t"] = c["cap_t"] + dt if c["T"] >= t_pre else 0.0
+                self.msg = f"{u.label}: 먼저 살살 펴는 중 (EXT {c['T']:.1f} N) — 힘 빼고 가만히.  스스로 못 펴는 손은 옆에서 펴서 잡아 주세요"
+                if c["cap_t"] >= min(1.0, P["hold"]):
                     c["pre"] = "release"
             else:
                 c["T"] = max(0.0, c["T"] - P["release"] * dt)
                 c["rest_t"] = c["rest_t"] + dt if c["T"] <= 0 else 0.0
                 if c["T"] <= 0:
-                    self.msg = f"{u.label}: 두 텐던 0 N — {max(0.0, P['rest'] - c['rest_t']):.0f}초 뒤 굽힘"
+                    self.msg = f"{u.label}: 두 텐던 0 N — {max(0.0, P['rest'] - c['rest_t']):.0f}초 뒤의 자세가 '편 자세(굽힘 0)' 가 됩니다. 그 뒤 굽힘 (잡아 주던 손은 그때 놓기)"
                 if c["rest_t"] >= P["rest"]:
                     if not est.ok:
                         self.msg = "비전 기다리는 중: " + est.why
@@ -888,8 +1257,29 @@ class Core:
             s.update(ph="rest0", pt=0.0, T=0.0)
 
     # ═══════════════════════════════════════════════════ ③ 자유 움직임 / ④ 양방향
-    def start_free(self, keys, learn=False, link=None):
-        """link: None = 연결 없음 (③ 확인, 지도 다듬기) | "virtual" = 가상 상대 | "pair" = 두 장갑 (치료사 ↔ 환자)"""
+    def cue_state(self):
+        """환자 실험의 동작 안내: (번호, 이름, 그 단계의 남은 시간, 몇 번째, 모두 몇 번).  번호: 0 준비·쉬기, 1 쥐기, 2 유지, 3 펴기, 9 끝.  실험이 아니면 None."""
+        e = self.exp
+        if not e or self.mode not in ("zero", "pre", "free"):
+            return None
+        lead, cue, reps = EXP_LEAD, e["cue"], int(e["reps"])
+        t = self.exp_t - lead
+        if self.mode != "free" or t < 0:
+            return 0, "준비", (lead - self.exp_t) if self.mode == "free" else lead, 0, reps
+        per = sum(cue)
+        k = int(t // per)
+        if k >= reps:
+            return 9, "끝", 0.0, reps, reps
+        x = t - k * per
+        for code, (name, d) in enumerate(zip(("쥐기", "유지", "펴기", "쉬기"), cue), start=1):
+            if x < d:
+                return (0 if code == 4 else code), name, d - x, k + 1, reps
+            x -= d
+        return 0, "쉬기", 0.0, k + 1, reps
+
+    def start_free(self, keys, learn=False, link=None, exp=None):
+        """link: None = 연결 없음 (③ 확인, 지도 다듬기) | "virtual" = 가상 상대 | "pair" = 두 장갑 (치료사 ↔ 환자)
+        exp: 환자 실험이면 dict(tag, cue, reps) — 기록 파일 이름에 tag 가 붙고, 동작 안내(cue)가 기록에 같이 남는다."""
         with self.rig.lock:
             if self.rig.estop or self.mode != "idle":
                 if self.mode != "idle":
@@ -909,22 +1299,37 @@ class Core:
                 self.msg = "지도가 없습니다 → 먼저 ② 캘리브레이션"
                 return False
             self.learn, self.learn_rows, self.link = learn, {u.key: [] for u in self.active}, link
+            self.exp, self.exp_t = (dict(exp) if (exp and link == "pair") else None), 0.0
             self.level, self.vis_bad, self.qp, self.qpd = 0.0, 0.0, NAN, 0.0
             for u in self.active:
                 u.reset()
                 u.learn = learn
                 u.hist.clear()
             self.reset_stats()
-            hdr = ["t", "dt", "link", "level", "K", "B", "f_max", "dz_on", "dz_gain", "q_virtual"]
+            hdr = ["t", "dt", "link", "level", "K", "B", "f_max", "dz_on", "dz_gain", "q_virtual", "two_way", "cue", "rep"]
             cols = ("dir", "q", "q_vis", "q_target", "w_enc", "vision_ok", "F_total", "F_spring", "F_deadzone", "flex_cmd", "ext_cmd", "flex_N", "ext_N",
-                    "flex_deg", "ext_deg", "flex_tgt", "ext_tgt", "flex_map", "ext_map", "flex_vel", "ext_vel")
+                    "flex_deg", "ext_deg", "flex_tgt", "ext_tgt", "flex_map", "ext_map", "flex_vel", "ext_vel", "flex_off", "ext_off", "flex_fadd", "ext_fadd", "K_used", "B_used")
             for u in self.active:
                 hdr += [f"{u.key}_{c}" for c in cols]
             if self.sim:
                 hdr += [f"{u.key}_{c}" for u in self.active for c in ("true_q", "true_flex_N", "true_ext_N")]
-            self.open_log("learn" if learn else ("free" if link is None else "bilateral_" + link), hdr)
-            self.mode, self.t, self.msg = "zero", 0.0, "손가락을 편 채 힘을 빼세요 (늘어짐 감고 0점 잡는 중)"
+            self.open_log("learn" if learn else ("free" if link is None else ("exp_" + self.exp["tag"] if self.exp else "bilateral_" + link)), hdr)
+            self.mode, self.t, self.msg = "zero", 0.0, "손가락을 편 채 힘을 빼세요 (늘어짐 감고 0점 잡는 중)" + self.map_note()
             return True
+
+    def map_note(self):
+        """위치만 따라가기인데 지도가 방향별 선이 없거나 다른 힘으로 만든 것이면 알려 준다."""
+        if self.learn or self.RP.get("follow", 0) < 0.5 or self.RP.get("refined", 0) < 0.5:
+            return ""
+        ff, old, diff = self.learn_force(), [], []
+        for u in self.active:
+            o = (u.map or {}).get("one") or {}
+            if not o.get("branches"):
+                old.append(u.label)
+            elif abs((o.get("t_take") or 0.0) - ff) > 0.05:
+                diff.append(f"{u.label} {o.get('t_take'):.1f} N")
+        return (("   ※ 굽힐 때·펼 때 지도가 따로 없음: " + ", ".join(old) + " → '지도 다듬기' 를 다시") if old else "") + \
+               ((f"   ※ 지도를 만든 힘이 지금 힘 상한({ff:.1f} N)과 다름: " + ", ".join(diff) + " → '지도 다듬기' 를 다시") if diff else "")
 
     def reset_stats(self):
         with self.rig.lock:
@@ -942,22 +1347,47 @@ class Core:
                 m.deg = m._prev = d0
             u.reset()
 
+    def gains(self, fid, side):
+        """손가락 fid 가 받는 연결 힘의 (K, B).  side 1 = 환자(나), 2 = 치료사(가상 상대)."""
+        L = self.LP
+        v = L.get("kb", {}).get(fid) if L.get("per", 0) else None
+        if not v:
+            return L["K"], L["B"]
+        return (v[0], v[1]) if side == 1 else (v[2], v[3])
+
+    def learn_force(self):
+        """'지도 다듬기' 에서 텐던을 거두는 힘 [N]. 위치만 따라가기(follow = 1)면 따라가기 힘 상한과 같은 힘 — 지도가 '그 힘으로 감기는 자리' 가 되게."""
+        return clamp(self.RP.get("f_follow", F_FOLLOW), 0.3, g2.T_TAKE_MAX) if self.RP.get("follow", 0) >= 0.5 else min(g2.T_TAKE_MAX, self.RP["t_take"])
+
     def finish_learn(self):
         out = []
         for u in self.active:
             u.learn = False
-            fm, why = g2.learn_free(self.learn_rows.get(u.key, []), self.RP["t_take"])
+            fm, why = learn_one(self.learn_rows.get(u.key, []), self.learn_force(), self.v_follow)
             if fm is None:
-                out.append(f"{u.label} 실패: {why}")
+                out.append(f"{u.label} 실패 (지도는 그대로): {why}")
                 continue
-            o = one_map(u.map, learned=fm)["one"]
+            m, note = u.map, ""
+            if fm["scale"] > 1.0:                             # 스스로 굽힌 범위가 더 넓다 → 굽힘 범위와 기준 곡선을 그 눈금으로 옮긴다
+                old = m["q_full_deg"]
+                m["q_full_deg"] = round(old * fm["scale"], 1)
+                for k in ("flex_F", "flex_E", "ext_F", "ext_E"):
+                    m[k] = _regrid(m[k], fm["scale"])
+                note = f"  굽힘 범위 {old:.0f}° → {m['q_full_deg']:.0f}° 로 넓힘 (스스로 굽힌 만큼)."
+            o = one_map(m, learned=fm)["one"]
             self.save_map(u)
-            out.append(f"{u.label} 지도를 다듬어 저장 (FLEX {o['F'][0]:.0f}→{o['F'][-1]:.0f}°, EXT {o['E'][0]:.0f}→{o['E'][-1]:.0f}°.  EXT 는 굽힐 때/펼 때 기록의 가운데, 둘의 차이 {o['gap_E']:+.0f}°)")
+            out.append(f"{u.label} 지도를 다듬어 저장: FLEX {o['F'][0]:.0f}→{o['F'][-1]:.0f}°, EXT {o['E'][0]:.0f}→{o['E'][-1]:.0f}°.{note}"
+                       f"  쓴 구간 수 (21 중): FLEX {fm['n']['F']}, EXT 굽힐 때 {fm['n']['E_drag']} / 펼 때 {fm['n']['E_reel']}"
+                       + (f", FLEX 펼 때 {fm['n'].get('F_drag', 0)}" if "F_drag" in fm["n"] else "")
+                       + (f".  펼 때 − 굽힐 때 차이: FLEX {o['gap_F']:+.0f}°, EXT {o['gap_E']:+.0f}° → 따라가기는 두 선을 따로 씀 (거둔 힘 {fm['t_take']:.1f} N)"
+                          if o.get("branches") else ".  ※ 한쪽 방향 기록이 모자라 선 하나만 씀 → 편 자세부터 주먹까지 천천히 서너 번 다시"))
         self.report = "지도 다듬기 결과\n" + "\n".join("■ " + x for x in out)
         return " | ".join(out)
 
     def step_free(self, dt):
         P, L = self.RP, self.LP
+        if self.learn:
+            P = dict(P, t_take=self.learn_force())
         if self.link:
             bad = any(not u.vok for u in self.active)
             self.vis_bad = self.vis_bad + dt if bad else 0.0
@@ -967,6 +1397,7 @@ class Core:
                 for a, b in self.pairs:                                 # a = 치료사, b = 환자
                     a.link = (b.q, b.qd) if L["two_way"] else None
                     b.link = (a.q, a.qd)
+                    a.kb, b.kb = self.gains(a.fid, 2), self.gains(b.fid, 1)
             else:
                 if L["auto"]:
                     mid, amp = 0.5 * (L["auto_lo"] + L["auto_hi"]), 0.5 * (L["auto_hi"] - L["auto_lo"])
@@ -978,21 +1409,77 @@ class Core:
                     self.qpd = 0.0
                 self.qp = qp
                 for u in self.active:
-                    u.link = (qp, self.qpd)
+                    u.kb = self.gains(u.fid, 1)
+                    if L.get("v_react", 0) < 0.5:             # 예전: 고정된(또는 정해진 대로 움직이는) 가상 상대
+                        u.link = (qp, self.qpd)
+                        continue
+                    K2, B2 = self.gains(u.fid, 2)             # 가상 상대가 받는 힘의 K, B
+                    flim = min(g2.VSD_FMAX, L["f_max"])
+                    if u.vq != u.vq:                          # 처음: 내 손가락과 같은 자세에서 시작
+                        u.vq, u.vqd = clamp(u.q, 0.0, 1.0), 0.0
+                    n = max(1, int(math.ceil(dt / 0.005)))
+                    h = dt / n
+                    for _ in range(n):
+                        dq = u.q - u.vq                       # 가상 상대가 받는 힘: 내가 받는 힘과 같은 식 (굽힘 차이 0.02 안쪽은 0), 방향은 반대
+                        dq = 0.0 if abs(dq) <= g2.VSD_DB else dq - math.copysign(g2.VSD_DB, dq)
+                        fr = clamp(self.level * (K2 * dq + B2 * (u.qd - u.vqd)), -flim, flim) if L["two_way"] else 0.0
+                        own = clamp(L.get("v_k", 0.0) * (qp - u.vq), -V_FMAX, V_FMAX)
+                        u.vqd = (u.vqd + (fr + own) / V_MASS * h) / (1.0 + V_DAMP / V_MASS * h)
+                        u.vq += u.vqd * h
+                        if not -0.1 <= u.vq <= 1.15:          # 가상 손가락의 굽힘 범위 끝
+                            u.vq, u.vqd = clamp(u.vq, -0.1, 1.15), 0.0
+                    u.link = (u.vq, u.vqd)
             if self.vis_bad >= 0.5:
                 self.msg = "비전이 끊겨 연결 힘을 내렸습니다 (마커 확인)"
             elif self.msg.startswith("비전이 끊겨"):
                 self.msg = "양방향 연결 중"
-        row = [self.t, dt, self.link or "", self.level, L["K"], L["B"], L["f_max"], int(L["dz_on"]), L["dz_gain"], self.qp]
+        cue = None
+        if self.exp:
+            if self.level >= 1.0:                             # 동작 안내는 연결이 다 켜진 뒤부터 센다
+                self.exp_t += dt
+            cue = self.cue_state()
+            if cue and cue[0] == 9 and not self.msg.startswith("블록 끝"):
+                self.msg = "블록 끝 — '정지' 를 누르세요"
+        row = [self.t, dt, self.link or "", self.level, L["K"], L["B"], L["f_max"], int(L["dz_on"]), L["dz_gain"], self.qp,
+               int(L["two_way"]) if self.link == "pair" else "", cue[0] if cue else "", cue[3] if cue else ""]
         for u in self.active:
             u.control(P, L, dt, u.vok, self.level if self.link else 0.0)
-            # 손가락이 멈춰 있으면 늘어짐 거두는 힘을 뺀다 (glove_v2 와 같음). 연결 힘은 그대로 둔다.
-            if u.dir == "idle" and not self.learn and P["rest_s"] >= 0:
-                k = clamp(1.0 - (u.still_t - P["idle_s"] - P["rest_s"]) / 0.3, 0.0, 1.0)
-                u.cmd = [u.cmd[0] * k, u.cmd[1] * k]
-                u.apply()
-            if self.learn and u.vok and u.qv == u.qv and -0.05 <= u.qv <= 1.1:
-                self.learn_rows[u.key].append((u.dir, u.dir_t, u.qv, u.f.flex.deg, u.f.ext.deg, u.cmd[0], u.cmd[1], u.f.flex.vel, u.f.ext.vel))
+            # 손가락이 멈춰 있으면: 두 텐던이 지도에 닿는 대로 늘어짐 거두는 힘을 뺀다 (위의 REACH 설명). 연결 힘은 그대로 둔다. rest_s < 0 이면 계속 당김.
+            if u.following:
+                u.rest_k, u.rest_q, u.stall_t = None, None, [0.0, 0.0]
+            elif u.dir == "idle" and not self.learn and P["rest_s"] >= 0:
+                cap, mt = min(g2.T_TAKE_MAX, P["t_take"]), (u.f.flex, u.f.ext)
+                e = [u.tgt[i] - mt[i].deg for i in (0, 1)]
+                if u.rest_k is None and u.rest_q is not None:   # 힘을 뺀 그 자세 그대로 (방향 판정만 잠깐 튀었음) → 뺀 채로 둔다
+                    u.rest_k, u.rest_e, u.rest_t = 0.0, None, 0.0
+                if u.rest_k is None:
+                    for i in (0, 1):
+                        u.stall_t[i] = u.stall_t[i] + dt if (u.cmd[i] >= 0.9 * cap and abs(mt[i].vel) < 15.0) else 0.0
+                    if all((not e[i] > REACH) or u.taut[i] or u.stall_t[i] >= STALL_S for i in (0, 1)):
+                        u.rest_k, u.rest_e, u.rest_t, u.rest_q = 1.0, None, 0.0, u.q
+                else:
+                    u.rest_k = max(0.0, u.rest_k - dt / 0.3)
+                    u.rest_t = u.rest_t + dt if u.rest_k <= 0.0 else 0.0
+                    if u.rest_e is None:
+                        if u.rest_t >= SETTLE_S:
+                            u.rest_e = [x if x > 0 else 0.0 for x in e]
+                    elif any(e[i] > u.rest_e[i] + REACH_AGAIN for i in (0, 1)):
+                        u.rest_k, u.stall_t, u.rest_q = None, [0.0, 0.0], None
+                if u.rest_k is not None:
+                    k = u.rest_k
+                    u.cmd = [u.cmd[0] * k, u.cmd[1] * k]
+                    u.I = {n: v * k for n, v in u.I.items()}    # 쌓아 둔 적분 힘도 같이 뺀다 (안 빼면 다시 움직이는 순간 그 힘이 한 번에 걸린다: 19:14 기록 45.85 초)
+                    u.out = list(u.cmd)
+                    u.apply()
+            else:
+                u.rest_k, u.stall_t = None, [0.0, 0.0]
+                if u.rest_q is not None and (self.learn or P["rest_s"] < 0 or abs(u.q - u.rest_q) >= REST_DQ):
+                    u.rest_q = None                             # 손가락이 실제로 움직였다 → 다음에 멈추면 처음부터 다시 감는다
+            if self.learn and u.vok:
+                # 비전 굽힘은 자르지 않은 값으로 (스스로 굽히면 캘리브레이션 범위의 1.3 배까지 간다 → 그 구간도 지도에 넣기 위해)
+                qr = (u.vis.deg - u.map["q_zero_deg"]) / u.map["q_full_deg"]
+                if -0.1 <= qr <= 1.6:
+                    self.learn_rows[u.key].append((u.dir, u.dir_t, qr, u.f.flex.deg, u.f.ext.deg, u.cmd[0], u.cmd[1], u.f.flex.vel, u.f.ext.vel))
             mF, mE = u.map_angles()
             u.map_now = [mF, mE]
             if u.dir != "idle" and not self.learn:              # 늘어짐 추종 오차 = 지도 각도 − 실제 스풀 각도 (움직이는 동안만 센다)
@@ -1004,7 +1491,7 @@ class Core:
                 s["bF"] += eF
                 s["bE"] += eE
             row += [u.dir, u.q, u.qv, u.link[0] if u.link else NAN, u.w, int(u.vok), u.fv, u.F_k, u.F_dz, u.cmd[0], u.cmd[1], u.f.flex.applied_N, u.f.ext.applied_N,
-                    u.f.flex.deg, u.f.ext.deg, u.tgt[0], u.tgt[1], mF, mE, u.f.flex.vel, u.f.ext.vel]
+                    u.f.flex.deg, u.f.ext.deg, u.tgt[0], u.tgt[1], mF, mE, u.f.flex.vel, u.f.ext.vel, u.off[0], u.off[1], u.fadd[0], u.fadd[1], (u.kb or (L["K"], L["B"]))[0], (u.kb or (L["K"], L["B"]))[1]]
         if self.sim:
             for u in self.active:
                 r = self.rig.rigs[(u.hand, u.fid)]
@@ -1045,7 +1532,7 @@ class Core:
                     self.align()
                 self.mode, self.t = "free", 0.0
                 if self.learn:
-                    self.msg = "지도 다듬기: 편 자세부터 끝까지 천천히 서너 번 굽혔다 펴고 '정지'"
+                    self.msg = "지도 다듬기: 편 자세 → 주먹 끝까지 (한 번에 4~5 초, 끝에서 1 초 멈춤) 서너 번 → '정지'"
                 elif self.link:
                     self.msg = "양방향 연결 중"
                 else:
@@ -1072,6 +1559,7 @@ class Core:
             self._hist_t = self.clock
             run = self.mode == "free"
             for u in self.units.values():
+                u.src_refined = self.RP.get("refined", 0) >= 0.5
                 on = run and u in self.active
                 qv = u.qv_now()
                 u.hist.append((self.clock, u.q if on else qv, u.link[0] if (on and u.link) else NAN, u.fv if on else 0.0, qv,
@@ -1149,7 +1637,7 @@ def selftest(core):
     print("\n[6] 가상 상대 (목표 0.6 에 고정, K 10, B 0.3) — 힘을 뺀 가상 손가락이 따라가는지")
     for k in keys:
         core.set_human(k, lambda t: None)
-    core.LP.update(K=10.0, B=0.3, q_p=0.6, auto=0, dz_on=0)
+    core.LP.update(K=10.0, B=0.3, q_p=0.6, auto=0, dz_on=0, v_react=0)
     core.start_free(keys, link="virtual")
     time.sleep(16)
     for k, hs in tail(3.0).items():

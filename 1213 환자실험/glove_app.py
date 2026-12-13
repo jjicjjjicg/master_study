@@ -40,6 +40,7 @@ SETTINGS = os.path.join(HERE, "settings.json")
 FONT = "맑은 고딕"
 COL = dict(flex="#2e7d32", ext="#c62828", target="#1565c0", now="#ef6c00", ok="#2e7d32", warn="#f9a825", bad="#c62828",
            grey="#9e9e9e", ink="#222222", sub="#666666", line="#d0d0d0", panel="#f6f7f9")
+BACK_COLOR = {"H1": "red", "H2": "green"}                    # 비전 프로그램에 넘기는 손등 마커 색 이름
 HAND_COLOR = {"H1": "빨강", "H2": "초록"}                     # 손등 마커 색 (비전: --back-colors red green)
 FINGER_KEY = {"T": "thumb", "I": "index", "M": "middle"}
 FINGER_KO = {"thumb": "엄지", "index": "검지", "middle": "중지"}
@@ -61,14 +62,20 @@ def vision_alive(rx, wait=1.2):
     return False
 
 
-def launch_vision(kind, two_hands):
-    """kind: "new" = 이 폴더의 vision_1213.py (마커 상태 표시, 늘 두 손 모드) | "old" = 1129 폴더의 step4_finger_bend_3d_v2.py"""
+def launch_vision(kind, hands):
+    """kind: "new" = 이 폴더의 vision_1213.py (마커 상태 표시) | "old" = 1129 폴더의 step4_finger_bend_3d_v2.py
+    hands: 시작 설정에서 고른 장갑의 비전 손 이름들 (예: ["H1"], ["H2"], ["H1", "H2"]) → 고른 손만 찾는다.
+      한 손: 그 손의 손등 색 하나만 (12/07·12/08 에 쓴 한 손 모드와 같은 옵션. H2 만 고르면 초록 손등 마커를 H2 라는 이름으로)
+      두 손: 빨강 = H1, 초록 = H2"""
     if not os.path.isfile(VISION_PY):
         return "비전용 파이썬이 없음: " + VISION_PY
-    if kind == "new":
-        cmd = [VISION_PY, os.path.join(HERE, "vision_1213.py"), "--hands", "2", "--back-colors", "red", "green", "--band"]
+    hands = sorted(set(hands))
+    if len(hands) > 1:
+        opt = ["--hands", "2", "--back-colors", "red", "green"]
     else:
-        cmd = [VISION_PY, "step4_finger_bend_3d_v2.py"] + (["--hands", "2", "--back-colors", "red", "green"] if two_hands else ["--back-color", "red"]) + ["--band"]
+        opt = ["--back-color", BACK_COLOR[hands[0]], "--hand-names", hands[0]]
+    script = os.path.join(HERE, "vision_1213.py") if kind == "new" else "step4_finger_bend_3d_v2.py"
+    cmd = [VISION_PY, script] + opt + ["--band"]
     print("비전 실행:", " ".join(cmd[1:]))
     VISION_PROC.append(subprocess.Popen(cmd, cwd=C.OLD, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0)))
     return ""
@@ -133,11 +140,15 @@ def draw_map(cv, u, x0, y0, w, h, live=None, rows=None):
     """길이 지도 (손가락마다 하나). 왼쪽 FLEX, 오른쪽 EXT. 가로 = 굽힘 q, 세로 = 스풀 각도. 굵은 선 = 지도."""
     m = u.map
     one = m.get("one") if m else None
+    if m and not getattr(u, "src_refined", False) and all(k in m for k in ("flex_F", "ext_F", "flex_E", "ext_E")):
+        one = dict(F=m["flex_F"], F_drag=m["ext_F"], E_drag=m["flex_E"], E_reel=m["ext_E"], E=m["flex_E"], branches=True)   # 캘리브레이션 지도 그대로
     for j, (key, name, col) in enumerate((("F", "FLEX 스풀 [°]", COL["flex"]), ("E", "EXT 스풀 [°]", COL["ext"]))):
         xa, wa = x0 + j * (w / 2 + 10), w / 2 - 20
         cv.create_rectangle(xa, y0, xa + wa, y0 + h, outline="#bbbbbb")
-        cv.create_text(xa + 4, y0 - 10, text=name + "   굵은 선 = 지도", anchor="w", font=(FONT, 9), fill=col)
-        vals = list(one[key]) if one else []
+        two = bool(one and one.get("branches"))                # 굽힐 때 / 펼 때 선이 따로 있는 지도
+        pair = (("F", "F_drag") if key == "F" else ("E_drag", "E_reel")) if two else ()      # (굽힐 때 선, 펼 때 선)
+        cv.create_text(xa + 4, y0 - 10, text=name + ("   굵은 선 = 굽힐 때, 점선 = 펼 때" if two else "   굵은 선 = 지도"), anchor="w", font=(FONT, 9), fill=col)
+        vals = (list(one[pair[0]]) + list(one[pair[1]])) if two else (list(one[key]) if one else [])
         empty = getattr(u, "empty_text", "지도 없음")
         if rows:
             vals += [r[2 + j] for r in rows]
@@ -157,7 +168,10 @@ def draw_map(cv, u, x0, y0, w, h, live=None, rows=None):
         if rows:
             for r in rows:
                 cv.create_rectangle(X(r[1]) - 1, Y(r[2 + j]) - 1, X(r[1]) + 1, Y(r[2 + j]) + 1, outline="", fill="#999999" if r[0] == "flex" else "#ddbbbb")
-        if one:
+        if two:
+            cv.create_line(*[c for q, v in zip(C.QS, one[pair[1]]) for c in (X(q), Y(v))], fill=col, width=2, dash=(5, 3))
+            cv.create_line(*[c for q, v in zip(C.QS, one[pair[0]]) for c in (X(q), Y(v))], fill=col, width=3)
+        elif one:
             cv.create_line(*[c for q, v in zip(C.QS, one[key]) for c in (X(q), Y(v))], fill=col, width=3)
         if live and live[0] == live[0]:
             cv.create_oval(X(live[0]) - 5, Y(live[1 + j]) - 5, X(live[0]) + 5, Y(live[1 + j]) + 5, outline="#111111", width=2)
@@ -335,21 +349,22 @@ class TabCalib(Tab):
         box.pack(anchor="w")
         pf = ttk.LabelFrame(left, text="설정", padding=2)
         pf.pack(anchor="w", pady=4)
-        self.apply_cal = self.param_grid(pf, g2.CAL_PARAMS, core.CP)
+        self.apply_cal = self.param_grid(pf, C.CAL_PARAMS, core.CP)
         row = ttk.Frame(left)
         row.pack(anchor="w", pady=2)
         ttk.Button(row, text="① 캘리브레이션 (지도 + 데드존)", command=self.do_cal).pack(side="left", padx=2)
         ttk.Button(row, text="정지", command=lambda: core.stop("정지")).pack(side="left", padx=2)
         row = ttk.Frame(left)
         row.pack(anchor="w", pady=2)
-        ttk.Button(row, text="② 지도 다듬기 (선택)", command=self.do_learn).pack(side="left", padx=2)
+        # (12/13 23:10) '지도 다듬기' 단추는 뺐다: 자유 움직임은 캘리브레이션 지도를 그대로 따라간다 (탭 ③ "지도" = 0). do_learn 은 남겨 둠
         ttk.Button(row, text="③ 데드존만 다시 재기", command=self.do_dz).pack(side="left", padx=2)
         ttk.Label(left, justify="left", font=(FONT, 9), foreground=COL["sub"], text=(
             "지도는 손가락마다 하나입니다 (FLEX 곡선 1 개, EXT 곡선 1 개).\n"
             "① 손은 힘을 뺍니다. 모터가 손가락을 천천히 굽혔다 폅니다 (손가락 하나에 약 1 분).\n"
             "   → 지도(늘어짐 보상) + 움직이기 시작하는 장력(데드존)\n"
             "   지도는 세게 당기지 않은 쪽 텐던의 기록으로 만듭니다.\n"
-            "② (선택) 약한 힘으로 거두는 동안 직접 천천히 서너 번 굽혔다 펴고 '정지'\n"
+            "② (선택) 약한 힘으로 거두는 동안 직접 서너 번 굽혔다 펴고 '정지'\n"
+            "   편 자세 → 주먹 끝까지, 한 번에 4~5 초, 끝에서 1 초 멈춤 (주먹까지가 새 굽힘 범위가 됩니다)\n"
             "   → 같은 지도를 그 기록으로 고칩니다 (스스로 못 움직이면 옆에서 손가락을 잡고).\n"
             "③ 지도는 두고 데드존만 다시 잽니다 (손가락 하나에 약 40 초)")).pack(anchor="w", pady=4)
         self.res = tk.Text(left, width=66, height=12, font=("Consolas", 9))
@@ -459,7 +474,14 @@ class TabCalib(Tab):
 
 
 # ═══════════════════════════════════════════════════════ ③ 캘리브레이션 확인
-VERIFY_PARAMS = [p for p in g2.RUN_PARAMS if p[0] in ("t_take", "kp", "ki", "kd", "margin", "lead", "u_pay", "po_ext", "pre_n", "rest_s", "tau_vis")]
+VERIFY_PARAMS = [(k, v, {"ki": f"힘 올려 지도에 닿기 [기본 {C.KI_TAKE:g}, 0 = 끔]", "u_pay": f"FLEX 풀기 힘 상한 [기본 {C.U_PAY:g} N]",
+                         "kp": "위치 P [기본 0.015, 올리면 덜덜거림]", "rest_s": "멈추면: 0 = 닿는 대로 힘 뺌, -1 = 계속 당김"}.get(k, d))
+                 for k, v, d in g2.RUN_PARAMS if k in ("t_take", "kp", "ki", "kd", "margin", "lead", "u_pay", "po_ext", "pre_n", "rest_s", "tau_vis")]
+VERIFY_PARAMS.insert(1, ("t_hold", C.T_HOLD, f"(예전 방식) 팽팽하면 낮출 힘 [{C.T_HOLD:g}]"))
+VERIFY_PARAMS[:0] = [("follow", C.FOLLOW, "방식: 1 = 위치만 따라감, 0 = 예전"),
+                     ("f_follow", C.F_FOLLOW, f"감는 힘 상한 [기본 {C.F_FOLLOW:g} N]"),
+                     ("refined", C.REFINED, "지도: 0 = 캘리브레이션 지도 그대로, 1 = 다듬은 지도"),
+                     ("slack", C.SLACK, f"지도보다 덜 감는 여유 [기본 {C.SLACK:g}°]")]
 
 
 class TabVerify(Tab):
@@ -593,6 +615,10 @@ class TabBilateral(Tab):
         fr.pack(anchor="w", fill="x", pady=4)
         self.slider(fr, "목표 (0 편 자세 ~ 1 다 굽힘)", "q_p", 0.0, 1.0, 0.05, "{:.2f}")
         ttk.Checkbutton(fr, text="자동 왕복 (0.15 ↔ 0.75, 6 초에 한 번)", variable=self.auto, command=lambda: self.set_lp("auto", int(self.auto.get()))).pack(anchor="w")
+        self.v_react = tk.BooleanVar(value=bool(core.LP.get("v_react", 0)))
+        ttk.Checkbutton(fr, text="가상 상대도 내 힘을 받아 움직임 (끄면 고정된 상대)", variable=self.v_react,
+                        command=lambda: self.set_lp("v_react", int(self.v_react.get()))).pack(anchor="w")
+        self.slider(fr, "   상대가 자기 목표를 고집하는 세기 (0 = 힘 뺀 손)", "v_k", 0.0, 30.0, 0.5, "{:.1f}", " N")
         row = ttk.Frame(left)
         row.pack(anchor="w", pady=6)
         tk.Button(row, text="0점 잡고 시작", font=(FONT, 11, "bold"), bg="#1565c0", fg="white", width=14, command=self.do_start).pack(side="left", padx=2)
@@ -603,16 +629,67 @@ class TabBilateral(Tab):
             "굽힘은 0 (편 자세) ~ 1 (다 굽힘). 차이 0.02 안쪽은 힘 0.\n"
             "시작하면 2 초에 걸쳐 천천히 연결됩니다.\n"
             "데드존 보상은 실제 장갑에서 아직 확인하지 않았습니다.\n→ 먼저 본인 손으로, 낮은 K 에서 켜 보세요.")).pack(anchor="w", pady=4)
-        self.cv = tk.Canvas(self.frame, background="white", width=640, height=640, highlightthickness=0)
-        self.cv.pack(side="left", fill="both", expand=True, padx=6)
+        right = ttk.Frame(self.frame)
+        right.pack(side="left", fill="both", expand=True, padx=6)
+        # 손가락별·방향별 K, B (그래프 아래): 켜면 왼쪽의 K, B 슬라이더 대신 이 표를 쓴다. 표를 고친 뒤 '표 적용' (시작할 때도 자동으로 적용)
+        fr = ttk.LabelFrame(right, text="손가락별 · 방향별 K, B", padding=4)
+        fr.pack(side="bottom", fill="x", pady=(4, 0))
+        grid = ttk.Frame(fr)
+        grid.pack(side="left")
+        for c, t in enumerate(("", "환자(나)  K", "B", "치료사(상대)  K", "B")):
+            ttk.Label(grid, text=t, font=(FONT, 9)).grid(row=0, column=c, padx=(14 if c == 3 else 2, 2), sticky="e")
+        self.kb_vars = {}
+        for r, fid in enumerate(self.cfg.fingers):
+            ttk.Label(grid, text=NAMES[fid], font=(FONT, 9)).grid(row=1 + r, column=0, sticky="w", padx=(0, 4))
+            old = core.LP.get("kb", {}).get(fid) or [core.LP["K"], core.LP["B"], core.LP["K"], core.LP["B"]]
+            self.kb_vars[fid] = [tk.StringVar(value=f"{round(v, 3):g}") for v in old]
+            for c, var in enumerate(self.kb_vars[fid]):
+                e = ttk.Entry(grid, textvariable=var, width=7, justify="right")
+                e.grid(row=1 + r, column=1 + c, padx=(14 if c == 2 else 2, 2), pady=1, sticky="e")
+                e.bind("<Return>", lambda _e: self.apply_kb())
+        box = ttk.Frame(fr)
+        box.pack(side="left", padx=(14, 0), anchor="n")
+        self.per = tk.BooleanVar(value=bool(core.LP.get("per", 0)))
+        row = ttk.Frame(box)
+        row.pack(anchor="w")
+        ttk.Checkbutton(row, text="이 표 사용", variable=self.per, command=self.apply_kb).pack(side="left")
+        ttk.Button(row, text="표 적용", width=8, command=self.apply_kb).pack(side="left", padx=8)
+        ttk.Label(box, font=(FONT, 9), foreground=COL["sub"], justify="left",
+                  text=f"각 칸 = 그 사람이 받는 힘의 K, B\n끄면 왼쪽 K, B 를 모든 손가락에\nK 0 ~ {C.K_MAX:g},  B 0 ~ {C.B_MAX:g}").pack(anchor="w", pady=(2, 0))
+        self.cv = tk.Canvas(right, background="white", width=640, height=500, highlightthickness=0)
+        self.cv.pack(side="top", fill="both", expand=True)
 
     def set_lp(self, key, v):
         with self.core.rig.lock:
             self.core.LP[key] = v
 
+    def apply_kb(self):
+        """손가락별·방향별 K, B 표를 읽어 넣는다 (숫자가 아니면 전 값, 범위 0 ~ K_MAX / B_MAX 로 자름). 움직이는 중에도 바로 바뀐다."""
+        old_all = self.core.LP.get("kb", {})
+        kb = {}
+        for fid, vs in self.kb_vars.items():
+            old = old_all.get(fid) or [self.core.LP["K"], self.core.LP["B"]] * 2
+            row = []
+            for c, var in enumerate(vs):
+                try:
+                    v = float(var.get())
+                    if v != v:
+                        raise ValueError
+                    v = C.clamp(v, 0.0, C.K_MAX if c % 2 == 0 else C.B_MAX)
+                except ValueError:
+                    v = old[c]
+                v = round(v, 3)
+                var.set(f"{v:g}")
+                row.append(v)
+            kb[fid] = row
+        with self.core.rig.lock:
+            self.core.LP["kb"], self.core.LP["per"] = kb, int(self.per.get())
+
     def do_start(self):
         if not self.ok_to_start():
             return
+        if getattr(self, "kb_vars", None):
+            self.apply_kb()
         core, keys, kind = self.core, self.sel(), self.kind.get()
         if core.sim:                                          # 가상 손가락: 치료사는 스스로 움직이고, 환자(또는 가상 상대를 따라갈 손)는 힘을 뺀다
             for k in keys:
@@ -734,7 +811,8 @@ class VisionPanel:
             cv.create_text(12, 44, anchor="w", font=(FONT, 10), fill=COL["bad"], text="비전 값이 안 들어옵니다.\n위의 '비전 켜기' 를 누르세요." if not core.sim else "가상 비전 준비 중")
             return
         y = 40
-        for hn in ("H1", "H2"):
+        extra = sorted(h for h in snap["hands"] if h not in self.glove_of)
+        for hn in sorted(self.glove_of):                      # 시작 설정에서 고른 장갑의 손만 보여 준다
             H = snap["hands"].get(hn)
             glove = self.glove_of.get(hn)
             role = next((u.role for u in core.units.values() if u.hand == hn), "")
@@ -743,7 +821,8 @@ class VisionPanel:
             cv.create_text(14, y + 32, anchor="w", font=(FONT, 9), fill=COL["sub"], text=(f"장갑 {glove}" + (f" ({role})" if role else "")) if glove else "(모터 연결 없음)")
             if H is None:
                 cv.create_text(W - 14, y + 14, anchor="e", font=(FONT, 10, "bold"), fill=COL["grey"], text="비전에 없음")
-                cv.create_text(14, y + 70, anchor="w", font=(FONT, 9), fill=COL["sub"], text="비전이 한 손 모드로 켜져 있습니다.")
+                cv.create_text(14, y + 80, anchor="w", font=(FONT, 9), fill=COL["bad"], width=W - 28,
+                               text="비전 프로그램이 이 손을 찾지 않는 모드로 켜져 있습니다.\n→ 비전 창을 닫고 위의 '비전 켜기' 를 누르세요.")
                 y += 208
                 continue
             seen = H["seen"] or core.sim
@@ -791,11 +870,21 @@ class VisionPanel:
             elif H.get("sign") == 0:
                 cv.create_text(14, y + 178, anchor="w", font=(FONT, 9, "bold"), fill="#b28704", width=W - 28,
                                text="검지·중지를 한두 번 굽혔다 펴 주세요\n(굽힘 방향을 아직 몰라 값이 ~추정으로 나옴)")
+            elif H.get("locked") and not all(H["locked"].get(FINGER_KEY[f], 1) for f in self.cfg.fingers):
+                nl = [FINGER_KO[FINGER_KEY[f]] for f in self.cfg.fingers if not H["locked"].get(FINGER_KEY[f], 1)]
+                cv.create_text(14, y + 178, anchor="w", font=(FONT, 9, "bold"), fill="#b28704", width=W - 28,
+                               text=f"마커 순서 등록 안 됨: {', '.join(nl)}\n→ 손을 펴고 비전 창에서 O (비전을 켤 때마다)")
             elif hid:
                 cv.create_text(14, y + 178, anchor="w", font=(FONT, 9), fill="#b28704", width=W - 28, text="잠깐 가려짐: " + ", ".join(hid))
             else:
-                cv.create_text(14, y + 178, anchor="w", font=(FONT, 9, "bold"), fill=COL["ok"], text="모든 마커가 보입니다" if what == "마커" else "모든 관절 각도가 나옵니다")
+                ro = [f"{FINGER_KO[k]} {n}" for k, n in (H.get("reorder") or {}).items() if n]
+                cv.create_text(14, y + 178, anchor="w", font=(FONT, 9, "bold"), fill=COL["ok"], width=W - 28,
+                               text=("모든 마커가 보입니다" if what == "마커" else "모든 관절 각도가 나옵니다") + (f"\n(순서 다시 매긴 횟수: {', '.join(ro)})" if ro else ""))
             y += 208
+        if extra:
+            cv.create_text(12, y + 8, anchor="nw", font=(FONT, 8), fill=COL["sub"], width=W - 24,
+                           text=f"(비전은 {', '.join(extra)} 도 찾고 있습니다. 고른 장갑의 손만 보려면 비전 창을 닫고 '비전 켜기')")
+            y += 30
         cv.create_text(12, y + 12, anchor="nw", font=(FONT, 8), fill=COL["sub"], width=W - 24,
                        text="● 보임   ◐ 잠깐 가려짐   ✕ 안 보임\n굽힘 = 관절 각도 합 (지도가 있으면 % 도 같이)\n"
                             "값 앞의 ~ (회색) = 추정값. 모터 제어에는 쓰이지 않습니다.\n"
@@ -815,7 +904,113 @@ class VisionPanel:
             cv.create_line(x - 4, y + 4, x + 4, y - 4, fill=COL["bad"], width=2)
 
 
-TABS = [TabCheck, TabCalib, TabVerify, TabBilateral]          # ← 탭을 더하려면 클래스를 만들어 여기에 넣는다 (예: 환자 실험 탭)
+# ═══════════════════════════════════════════════════════ ⑤ 환자 실험
+class TabExperiment(TabBilateral):
+    """단방향 / 양방향 비교 실험. 두 조건에서 환자 쪽 규칙(스프링-댐퍼, 같은 K·B·힘 상한)은 똑같고, 치료사에게 힘이 돌아가는지만 다르다.
+    화면(손가락 그림·막대·힘)은 ④ 양방향 제어의 것을 그대로 쓴다. 기록 파일: logs/…_exp_<참가자>_<uni|bi>_b<블록>.csv (+ 설정 값 params.json)."""
+    title = "⑤ 환자 실험"
+    CUE = (("쥐기", 3.0), ("유지", 2.0), ("펴기", 3.0), ("쉬기", 4.0))
+
+    def build(self):
+        tk, ttk = self.tk, self.ttk
+        core = self.core
+        left = ttk.Frame(self.frame)
+        left.pack(side="left", fill="y")
+        self.kind = tk.StringVar(value="pair")
+        fr = ttk.LabelFrame(left, text="조건", padding=4)
+        fr.pack(anchor="w", fill="x")
+        self.cond = tk.StringVar(value="uni")
+        ttk.Radiobutton(fr, text="단방향  (치료사 → 환자.  치료사는 힘을 못 느낌)", value="uni", variable=self.cond).pack(anchor="w")
+        ttk.Radiobutton(fr, text="양방향  (치료사 ↔ 환자.  치료사도 힘을 느낌)", value="bi", variable=self.cond).pack(anchor="w")
+        row = ttk.Frame(fr)
+        row.pack(anchor="w", pady=2)
+        self.pid, self.block, self.reps = tk.StringVar(value="P1"), tk.IntVar(value=1), tk.IntVar(value=10)
+        ttk.Label(row, text="참가자").pack(side="left")
+        ttk.Combobox(row, textvariable=self.pid, values=("P1", "P2", "연습"), width=5).pack(side="left", padx=(2, 8))
+        ttk.Label(row, text="블록").pack(side="left")
+        ttk.Spinbox(row, from_=1, to=99, textvariable=self.block, width=3).pack(side="left", padx=(2, 8))
+        ttk.Label(row, text="반복").pack(side="left")
+        ttk.Spinbox(row, from_=1, to=50, textvariable=self.reps, width=3).pack(side="left", padx=2)
+        row = ttk.Frame(fr)
+        row.pack(anchor="w", pady=2)
+        self.cue_v = []
+        for name, d in self.CUE:
+            v = tk.StringVar(value=f"{d:g}")
+            ttk.Label(row, text=name).pack(side="left")
+            ttk.Entry(row, textvariable=v, width=4).pack(side="left", padx=(1, 6))
+            self.cue_v.append(v)
+        ttk.Label(row, text="초").pack(side="left")
+        box, self.sel = self.picker(left)
+        box.pack(anchor="w", pady=4)
+        fr = ttk.LabelFrame(left, text="연결 세기 (두 조건에서 같은 값으로)", padding=4)
+        fr.pack(anchor="w", fill="x")
+        self.sc = {"K": self.slider(fr, "K  스프링 (굽힘 차이 → 힘)", "K", 0.0, C.K_MAX, 0.5, "{:.1f}", " N"),
+                   "B": self.slider(fr, "B  댐퍼 (속도 차이 → 힘)", "B", 0.0, C.B_MAX, 0.05, "{:.2f}", " N·s"),
+                   "f_max": self.slider(fr, "힘 상한", "f_max", 1.0, g2.VSD_FMAX, 0.5, "{:.1f}", " N")}
+        self.dz_on = tk.BooleanVar(value=bool(core.LP["dz_on"]))
+        ttk.Checkbutton(fr, text="데드존 보상", variable=self.dz_on).pack(anchor="w")
+        self.sc["dz_gain"] = self.slider(fr, "   보상 비율 (0~1)", "dz_gain", 0.0, 1.0, 0.05, "{:.2f}")
+        row = ttk.Frame(left)
+        row.pack(anchor="w", pady=6)
+        tk.Button(row, text="0점 잡고 시작", font=(FONT, 11, "bold"), bg="#1565c0", fg="white", width=14, command=self.do_start).pack(side="left", padx=2)
+        ttk.Button(row, text="정지", command=lambda: core.stop("정지")).pack(side="left", padx=4)
+        ttk.Label(left, justify="left", font=(FONT, 9), foreground=COL["sub"], text=(
+            "환자에게 가는 힘 = K × (치료사 굽힘 − 환자 굽힘) + B × (속도 차이)\n"
+            "→ 환자가 치료사만큼 움직이면 힘 0, 뒤처진 만큼만 당겨 줍니다.\n"
+            "단방향은 이 힘을 환자에게만, 양방향은 같은 크기를 치료사에게도 돌려줍니다.\n"
+            "시작하면 0점을 잡고 2 초에 걸쳐 연결된 뒤, 3 초 뒤부터 동작 안내가 나옵니다.\n"
+            "반복이 끝나면 '정지'. 블록 번호는 시작할 때마다 하나씩 올라갑니다.")).pack(anchor="w", pady=4)
+        self.cv = tk.Canvas(self.frame, background="white", width=640, height=640, highlightthickness=0)
+        self.cv.pack(side="left", fill="both", expand=True, padx=6)
+
+    def do_start(self):
+        core = self.core
+        if len(self.cfg.gloves) < 2:
+            core.msg = "환자 실험은 두 장갑(치료사·환자)으로 켜야 합니다"
+            return
+        if not self.ok_to_start():
+            return
+        try:
+            cue = [max(0.0, float(v.get())) for v in self.cue_v]
+            block, reps = int(self.block.get()), max(1, int(self.reps.get()))
+        except (ValueError, self.tk.TclError):
+            core.msg = "반복·블록·시간 칸에 숫자를 넣어 주세요"
+            return
+        if sum(cue) < 1.0:
+            core.msg = "동작 시간의 합이 1 초보다 짧습니다"
+            return
+        cond = self.cond.get()
+        pid = "".join(ch for ch in self.pid.get().strip() if ch.isalnum()) or "P"
+        with core.rig.lock:                                   # 이 탭의 칸에 보이는 값 그대로 (다른 탭에서 바꾼 값이 남아 있지 않게)
+            for k, sc in self.sc.items():
+                core.LP[k] = float(sc.get())
+            core.LP.update(two_way=int(cond == "bi"), dz_on=int(self.dz_on.get()), on=1, auto=0)
+        keys = self.sel()
+        if core.sim:
+            for k in keys:
+                mover = core.units[k].role == "치료사"
+                core.set_human(k, (lambda t: 0.0 if t < 6 else 0.4 - 0.3 * math.cos(2 * math.pi * 0.2 * (t - 6))) if mover else (lambda t: None))
+        if core.start_free(keys, link="pair", exp=dict(tag=f"{pid}_{cond}_b{block:02d}", cue=cue, reps=reps)):
+            self.block.set(block + 1)
+
+    def tick(self):
+        super().tick()
+        cv, core = self.cv, self.core
+        with core.rig.lock:
+            cue = core.cue_state()
+            tag = core.exp["tag"] if core.exp else ""
+            two = bool(core.LP["two_way"])
+        if not cue:
+            return
+        code, name, left, k, n = cue
+        W = max(560, int(cv.winfo_width()) - 16)
+        col = {1: "#c62828", 2: "#ef6c00", 3: "#1565c0", 9: "#2e7d32"}.get(code, "#616161")
+        cv.create_rectangle(W - 330, 0, W + 8, 26, fill=col, outline="")
+        cv.create_text(W - 322, 13, anchor="w", fill="white", font=(FONT, 12, "bold"),
+                       text=f"{'양방향' if two else '단방향'}  {tag}   {name}" + (f" {left:0.0f}" if code != 9 else "") + (f"   {k}/{n}" if k else ""))
+
+
+TABS = [TabCheck, TabCalib, TabVerify, TabBilateral, TabExperiment]          # ← 탭을 더하려면 클래스를 만들어 여기에 넣는다 (예: 환자 실험 탭)
 
 
 # ═══════════════════════════════════════════════════════ 창
@@ -872,7 +1067,7 @@ class App:
         elif vision_alive(self.core.rig.rx, 0.3):
             self.core.msg = "비전 프로그램이 이미 켜져 있습니다"
         else:
-            err = launch_vision("old" if self.cfg.vision == "old" else "new", len(self.cfg.gloves) > 1)
+            err = launch_vision("old" if self.cfg.vision == "old" else "new", [h for _, h in self.cfg.gloves])
             self.core.msg = err or "비전 프로그램을 켰습니다 (카메라가 열릴 때까지 10 초쯤). 비전 창에서 손을 편 채 O"
 
     def on_tab(self, _=None):
@@ -982,7 +1177,7 @@ def ask_config(saved):
         ttk.Checkbutton(box, text=NAMES[f], variable=fing[f]).pack(side="left", padx=4)
     r += 1
     ttk.Label(fr, text="3. 비전 프로그램", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w", pady=(12, 0))
-    for val, text in (("new", "새 비전 (vision_1213: 마커별 상태 표시, 두 손까지 자동)"), ("old", "기존 비전 (step4_finger_bend_3d_v2 그대로)"), ("none", "켜지 않음 (이미 켜 두었거나 나중에 '비전 켜기')")):
+    for val, text in (("new", "새 비전 (vision_1213: 마커별 상태 표시, 고른 장갑의 손만 찾음)"), ("old", "기존 비전 (step4_finger_bend_3d_v2 그대로)"), ("none", "켜지 않음 (이미 켜 두었거나 나중에 '비전 켜기')")):
         r += 1
         ttk.Radiobutton(fr, text=text, value=val, variable=vision).grid(row=r, column=0, columnspan=4, sticky="w", padx=12)
     r += 1
@@ -1106,7 +1301,7 @@ def main():
             r.destroy()
         return
     if not cfg.sim and cfg.vision != "none" and not a.selftest and not vision_alive(core.rig.rx):
-        err = launch_vision(cfg.vision, len(cfg.gloves) > 1)
+        err = launch_vision(cfg.vision, [h for _, h in cfg.gloves])
         if err:
             print(err)
     core.start()
