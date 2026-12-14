@@ -308,7 +308,8 @@ class TabCheck(Tab):
             cv.create_text(10, y, anchor="w", font=(FONT, 11, "bold"), text=u.label + (f"  ({u.role})" if u.role else ""))
             deg = u.f.est.raw_deg
             hbar(cv, 150, y + 22, 280, deg / 200.0, COL["target"], "손가락 굽힘 (비전)", (f"{deg:.0f}°" if deg == deg else "—") + ("" if u.f.est.ok else f"  [{core.vision_why(u)}]"))
-            for k, (m, nm, col) in enumerate(((u.f.flex, "FLEX (굽힘 텐던)", COL["flex"]), (u.f.ext, "EXT (폄 텐던)", COL["ext"]))):
+            rw = bool(core.wire(u.glove, u.fid))              # 모터를 옮겨 단 손가락: 어느 모터가 도는지 적어 준다
+            for k, (m, nm, col) in enumerate(((u.f.flex, "FLEX (엄지 모터)" if rw else "FLEX (굽힘 텐던)", COL["flex"]), (u.f.ext, "EXT (검지 모터)" if rw else "EXT (폄 텐던)", COL["ext"]))):
                 hbar(cv, 150, y + 44 + 22 * k, 280, abs(m.applied_N) / C.JOG_TMAX, col if m.applied_N >= 0 else COL["grey"], nm, f"{m.applied_N:+.1f} N   스풀 {m.deg:6.0f}°")
             y += 96
         y += 6
@@ -924,7 +925,7 @@ class TabExperiment(TabBilateral):
         ttk.Radiobutton(fr, text="양방향  (치료사 ↔ 환자.  치료사도 힘을 느낌)", value="bi", variable=self.cond).pack(anchor="w")
         row = ttk.Frame(fr)
         row.pack(anchor="w", pady=2)
-        self.pid, self.block, self.reps = tk.StringVar(value="P1"), tk.IntVar(value=1), tk.IntVar(value=10)
+        self.pid, self.block, self.reps = tk.StringVar(value=self.core.session or "P1"), tk.IntVar(value=1), tk.IntVar(value=10)
         ttk.Label(row, text="참가자").pack(side="left")
         ttk.Combobox(row, textvariable=self.pid, values=("P1", "P2", "연습"), width=5).pack(side="left", padx=(2, 8))
         ttk.Label(row, text="블록").pack(side="left")
@@ -1021,6 +1022,10 @@ class App:
         self.core, self.cfg = core, cfg
         root = self.root = tk.Tk()
         who = " + ".join(f"{g}:{h}" for g, h in cfg.gloves)
+        if core.session:
+            who = f"참가자 {core.session} — " + who
+        if core.rewire:
+            who += f"   [{', '.join(core.rewire)} 중지 = 엄지 FLEX 모터 + 검지 EXT 모터]"
         root.title(f"손 재활 장갑 통합 프로그램 (1213) — {who}" + ("   [가상 손가락 연습]" if cfg.sim else ("   [비전만 확인 — 모터를 쓰지 않음]" if cfg.no_motor else "")) + "      Space / Esc = 비상정지")
         root.geometry("1400x860")
         for cls in ("TButton", "Button", "TCheckbutton", "Checkbutton", "TRadiobutton", "Radiobutton"):     # Space 는 비상정지에만 쓴다
@@ -1155,8 +1160,17 @@ def ask_config(saved):
     patient = tk.StringVar(value=saved.get("patient", "G2"))
     fing = {f: tk.BooleanVar(value=f in saved.get("fingers", ["T", "I", "M"])) for f in ("T", "I", "M")}
     vision = tk.StringVar(value=saved.get("vision", "new"))
+    session = tk.StringVar(value=saved.get("session", ""))
+    rew = {g: tk.BooleanVar(value=g in saved.get("rewire", [])) for g in ("G1", "G2")}
     err = tk.StringVar()
     r = 0
+    ttk.Label(fr, text="0. 참가자 코드", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w")
+    r += 1
+    box0 = ttk.Frame(fr)
+    box0.grid(row=r, column=0, columnspan=4, sticky="w", padx=12, pady=(0, 10))
+    ttk.Entry(box0, textvariable=session, width=10).pack(side="left")
+    ttk.Label(box0, text="  예) P1, P2  (이름은 쓰지 마세요).  기록이 logs\\<코드> 폴더에 모이고,\n  환자 장갑은 이 코드로 만든 지도만 씁니다. 비우면 예전처럼 logs 에 저장.", justify="left").pack(side="left")
+    r += 1
     ttk.Label(fr, text="1. 장갑 (모터)", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w")
     for g in ("G1", "G2"):
         r += 1
@@ -1168,6 +1182,10 @@ def ask_config(saved):
     ttk.Label(fr, text="장갑을 2개 쓸 때 환자가 끼는 장갑:").grid(row=r, column=0, columnspan=2, sticky="w", padx=(12, 4), pady=(4, 0))
     ttk.Radiobutton(fr, text="G1", value="G1", variable=patient).grid(row=r, column=2, sticky="w")
     ttk.Radiobutton(fr, text="G2", value="G2", variable=patient).grid(row=r, column=3, sticky="w")
+    r += 1
+    ttk.Label(fr, text="중지 텐던을 엄지 FLEX · 검지 EXT 모터에\n옮겨 단 장갑 (손가락은 중지만 쓸 수 있음):", justify="left").grid(row=r, column=0, columnspan=2, sticky="w", padx=(12, 4), pady=(4, 0))
+    ttk.Checkbutton(fr, text="G1", variable=rew["G1"]).grid(row=r, column=2, sticky="w")
+    ttk.Checkbutton(fr, text="G2", variable=rew["G2"]).grid(row=r, column=3, sticky="w")
     r += 1
     ttk.Label(fr, text="2. 손가락", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w", pady=(12, 0))
     r += 1
@@ -1198,7 +1216,12 @@ def ask_config(saved):
         if len(set(gl.values())) != len(gl):
             err.set("두 장갑의 손등 마커 색이 서로 달라야 합니다")
             return
-        out.update(mode=mode.get(), gloves=gl, patient=patient.get(), fingers=fs, vision=vision.get())
+        rw = [g for g in ("G1", "G2") if rew[g].get() and g in gl]
+        if rw and fs != ["M"]:
+            err.set(f"장갑 {', '.join(rw)} 는 모터를 옮겨 달았으므로 손가락은 중지만 고르세요")
+            return
+        out.update(mode=mode.get(), gloves=gl, patient=patient.get(), fingers=fs, vision=vision.get(), rewire=rw,
+                   session="".join(ch for ch in session.get().strip() if ch.isalnum() or ch in "_-"))
         root.destroy()
     r += 1
     row = ttk.Frame(fr)
@@ -1263,12 +1286,14 @@ def main():
     ap.add_argument("--sim", action="store_true", help="모터·카메라 없이 가상 손가락으로")
     ap.add_argument("--no-motor", action="store_true", help="비전만 확인 (모터 장치를 열지 않음)")
     ap.add_argument("--no-log", action="store_true")
+    ap.add_argument("--session", default="", help="참가자 코드 (기록 폴더 이름). 예) P2")
+    ap.add_argument("--rewire", nargs="*", default=[], metavar="장갑", help="중지 텐던을 엄지 FLEX · 검지 EXT 모터에 옮겨 단 장갑. 예) --rewire G2  (손가락은 M 만)")
     ap.add_argument("--selftest", action="store_true", help="(--sim) 화면 없이 한 바퀴 돌리고 숫자만 출력")
     ap.add_argument("--ui-test", default="", metavar="폴더", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.gloves:
         cfg = argparse.Namespace(sim=a.sim, no_motor=a.no_motor and not a.sim, gloves=[tuple(x.split(":")) for x in a.gloves], patient=a.patient, fingers=a.fingers,
-                                 vision=a.vision, no_log=a.no_log or a.no_motor)
+                                 vision=a.vision, no_log=a.no_log or a.no_motor, session=a.session, rewire=a.rewire)
     else:
         saved = {}
         try:
@@ -1286,7 +1311,7 @@ def main():
         with open(SETTINGS, "w", encoding="utf-8") as fp:
             json.dump(got, fp, indent=1, ensure_ascii=False)
         cfg = argparse.Namespace(sim=got["mode"] == "sim", no_motor=got["mode"] == "vision", gloves=sorted(got["gloves"].items()), patient=got["patient"],
-                                 fingers=got["fingers"], vision=got["vision"], no_log=a.no_log or got["mode"] == "vision")
+                                 fingers=got["fingers"], vision=got["vision"], no_log=a.no_log or got["mode"] == "vision", session=got.get("session", ""), rewire=got.get("rewire", []))
     try:
         core = C.Core(cfg)
     except Exception as e:                                    # 모터 장치(DAQ)나 비전 수신 포트를 못 연 경우

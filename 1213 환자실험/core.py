@@ -31,6 +31,7 @@ import csv
 import json
 import math
 import os
+import shutil
 import statistics
 import sys
 import threading
@@ -59,7 +60,12 @@ DZ_DQ = 0.05                       # 굽힘이 범위의 5 % 넘게 변하고 �
 DZ_LIMIT = (0.3, 7.0)              # 이 밖의 값은 잘못 잰 것으로 보고 쓰지 않는다
 F_ENG, QD_LEAD = 0.4, 0.15         # 데드존 보상: |F| 가 0.4 N 이면 76 % 가 들어감 / 손가락이 F 반대로 이보다 빨리 움직이면 보상 0  (bilateral_vsd 와 같은 값)
 
-JOG_TMAX = 6.0                     # N    ① 동작 확인에서 당기는 힘의 한계
+JOG_TMAX = 10.0                    # N    ① 동작 확인에서 당기는 힘의 한계 (12/14 낮: 6 → 10. 굽은 손은 4~5.5 N 으로 덜 펴져서)
+# (12/14 낮) 모터를 옮겨 단 장갑: 중지의 굽힘 텐던은 엄지 FLEX 모터에, 폄 텐던은 검지 EXT 모터에 달려 있다.
+#   배선 표(1129 폴더 motor_glove_cal.MOTOR_SPECS)는 고치지 않고, 프로그램을 켤 때 그 장갑의 '중지' 자리에 두 모터의 배선을 끼워 넣는다.
+#   이때 그 두 모터를 같이 쓰게 되는 엄지·검지는 고를 수 없다 (손가락은 중지만).
+REWIRE = {"M": ("T", "I")}         # 손가락: (FLEX 를 빌려 온 손가락, EXT 를 빌려 온 손가락)
+REWIRE_TAG = "M=T_FLEX+I_EXT"      # 지도·데드존 파일에 적어 두는 표시 (연결이 다른 때 만든 지도는 읽지 않는다)
 JOG_UP, JOG_DOWN = 1.5, 3.0        # N/s  올리는 / 내리는 빠르기
 PAY_N, PAY_SPEED = 0.9, 600.0      # FLEX 스풀을 편 자세 자리까지 풀어 주는 힘 [N], 푸는 속도 상한 [°/s]  (f2_ramp 와 같은 값)
 REL_RATE = 3.0                     # N/s  정지할 때 힘을 내리는 빠르기 (f2_ramp 에서 과속 없이 쓴 값)
@@ -562,6 +568,13 @@ class Core:
         self.sim = bool(cfg.sim)
         base = os.path.join(HERE, "sim_out") if self.sim else HERE          # 가상 실행은 실제 지도·기록을 건드리지 않는다
         self.map_dir, self.log_dir = os.path.join(base, "maps"), os.path.join(base, "logs")
+        # 참가자 코드 (12/14 추가): 주면 기록이 logs/<코드>/ 에 모이고, 지도·데드존을 저장할 때마다 logs/<코드>/maps/ 에 사본이 남는다.
+        #   환자 장갑의 지도는 '이 참가자 코드로 만든 것' 만 읽는다 → 앞 사람의 지도가 남아 있어도 쓰지 않는다 (캘리브레이션을 새로 해야 함)
+        self.session = "".join(ch for ch in str(getattr(cfg, "session", "") or "") if ch.isalnum() or ch in "_-")
+        if self.session:
+            self.log_dir = os.path.join(self.log_dir, self.session)
+        self.skipped = []                                     # 다른 참가자의 것이라 읽지 않은 지도
+        self.log_n = 0
         if len({h for _, h in cfg.gloves}) != len(cfg.gloves) or len({g for g, _ in cfg.gloves}) != len(cfg.gloves):
             raise ValueError("장갑마다 서로 다른 비전 손(H1/H2)을 골라야 합니다")
         if self.sim and not hasattr(sd.SimRig, "FRICS"):
@@ -569,13 +582,23 @@ class Core:
             bilateral_vsd.install_sim(sd)
         a = argparse.Namespace(sim=self.sim, finger=cfg.fingers[0])
         self.no_motor = bool(getattr(cfg, "no_motor", False)) and not self.sim
+        self.rewire = sorted({g for g in (getattr(cfg, "rewire", None) or [])} & {g for g, _ in cfg.gloves})      # 모터를 옮겨 단 장갑
+        if self.rewire and set(cfg.fingers) - set(REWIRE):
+            raise ValueError(f"장갑 {', '.join(self.rewire)} 는 중지 텐던을 엄지 FLEX · 검지 EXT 모터에 옮겨 단 상태입니다 → 손가락은 중지만 고르세요")
         load_hw = sd.load_hw
-        if self.no_motor:                                     # 비전만 확인: 모터 장치(DAQ)를 열지 않는다. 비전 수신은 실제 그대로.
-            def _no_daq():
-                hw = load_hw()
+
+        def _hw():
+            hw = load_hw()
+            if self.no_motor:                                 # 비전만 확인: 모터 장치(DAQ)를 열지 않는다. 비전 수신은 실제 그대로.
                 hw.DAQ_AVAILABLE = False
-                return hw
-            sd.load_hw = _no_daq
+            for g in self.rewire:                             # 그 장갑의 중지 자리에 엄지 FLEX / 검지 EXT 모터의 배선(채널·극성)을 끼워 넣는다
+                for fid, (ff, fe) in REWIRE.items():
+                    hw.MOTOR_SPECS[f"{g}_{fid}_FLEX"] = dict(hw.MOTOR_SPECS[f"{g}_{ff}_FLEX"])
+                    hw.MOTOR_SPECS[f"{g}_{fid}_EXT"] = dict(hw.MOTOR_SPECS[f"{g}_{fe}_EXT"])
+                    print(f"모터 연결 바꿈: {g} 중지 FLEX = 모터 {hw.MOTOR_SPECS[f'{g}_{fid}_FLEX']['id']} (엄지 FLEX 자리),  EXT = 모터 {hw.MOTOR_SPECS[f'{g}_{fid}_EXT']['id']} (검지 EXT 자리)")
+            return hw
+        if self.no_motor or self.rewire:
+            sd.load_hw = _hw
         try:
             self.rig = sd.Rig(a, list(cfg.gloves), fingers=list(cfg.fingers))
         finally:
@@ -592,11 +615,23 @@ class Core:
                     u.role = "환자" if glove == cfg.patient else "치료사"
                 u.map, u.map_from = self.load_map(glove, fid)
                 d = dz_all.get(u.key)
+                if self.session and not self.sim and glove == cfg.patient and u.map and u.map.get("session", "") != self.session:
+                    self.skipped.append(f"{u.key} ({u.map.get('session') or '코드 없음'}, {u.map.get('date', '')[5:16]})")
+                    u.map, u.map_from, d = None, "", None
+                # 모터 연결이 지금과 다를 때 만든 지도·데드존은 쓰지 않는다 (스풀이 다른 모터다)
+                if not self.sim and u.map and u.map.get("wire", "") != self.wire(glove, fid):
+                    self.skipped.append(f"{u.key} (모터 연결이 다를 때 만든 지도, {u.map.get('date', '')[5:16]})")
+                    u.map, u.map_from = None, ""
+                if not self.sim and d and d.get("wire", "") != self.wire(glove, fid):
+                    d = None
                 if d:
                     u.dz, u.dz_src = [float(d["flex"]), float(d["ext"])], d.get("src", "")
                 self.units[u.key] = u
         self.rig.safety = self.safety
         self.mode, self.msg, self.t = "idle", "대기", 0.0
+        if self.skipped:
+            self.msg = f"예전 지도 {len(self.skipped)}개는 쓰지 않습니다 (다른 참가자의 것이거나 모터 연결이 다를 때 만든 것) → ② 캘리브레이션부터 하세요"
+            print("읽지 않은 지도:", ", ".join(self.skipped))
         self.clock = 0.0
         self.CP = {k: v for k, v, _ in CAL_PARAMS}
         self.v_follow = 2000.0 if self.sim else V_FOLLOW      # (가상 손가락은 스풀이 실제 장갑의 약 3 배 돈다: 지도 폭 1200~1600°)
@@ -622,6 +657,10 @@ class Core:
     def map_path(self, glove, fid):
         return os.path.join(self.map_dir, f"{glove}_{fid}.json")
 
+    def wire(self, glove, fid):
+        """이 손가락의 모터 연결 표시: 옮겨 단 장갑의 중지면 REWIRE_TAG, 원래 배선이면 ""."""
+        return REWIRE_TAG if (glove in self.rewire and fid in REWIRE) else ""
+
     def load_map(self, glove, fid):
         """(지도, 어디서 읽었나).  이 폴더 → 없으면 1207 폴더(읽기만).  가상 실행은 가상 지도."""
         cands = [(self.map_path(glove, fid), "")]
@@ -638,9 +677,23 @@ class Core:
 
     def save_map(self, u):
         os.makedirs(self.map_dir, exist_ok=True)
+        u.map["session"] = self.session
+        u.map["wire"] = self.wire(u.glove, u.fid)
         with open(self.map_path(u.glove, u.fid), "w", encoding="utf-8") as fp:
             json.dump(u.map, fp, indent=1, ensure_ascii=False)
         u.map_from = ""
+        self.keep_copy(self.map_path(u.glove, u.fid), f"{u.glove}_{u.fid}")
+
+    def keep_copy(self, src, tag):
+        """지도·데드존을 저장할 때마다 기록 폴더의 maps/ 에 시각을 붙인 사본을 남긴다 (다음 캘리브레이션이 덮어써도 남도록)."""
+        if getattr(self.cfg, "no_log", False):
+            return
+        try:
+            d = os.path.join(self.log_dir, "maps")
+            os.makedirs(d, exist_ok=True)
+            shutil.copy2(src, os.path.join(d, time.strftime("%Y%m%d_%H%M%S") + f"_{tag}.json"))
+        except OSError as e:
+            print("지도 사본 저장 실패:", e)
 
     def dz_path(self):
         return os.path.join(self.map_dir, "deadzone.json")
@@ -655,10 +708,11 @@ class Core:
     def save_dz(self, u, src):
         u.dz_src = src
         d = self.load_dz()
-        d[u.key] = dict(flex=round(u.dz[0], 2), ext=round(u.dz[1], 2), src=src, date=time.strftime("%Y-%m-%d %H:%M:%S"))
+        d[u.key] = dict(flex=round(u.dz[0], 2), ext=round(u.dz[1], 2), src=src, date=time.strftime("%Y-%m-%d %H:%M:%S"), wire=self.wire(u.glove, u.fid))
         os.makedirs(self.map_dir, exist_ok=True)
         with open(self.dz_path(), "w", encoding="utf-8") as fp:
             json.dump(d, fp, indent=1, ensure_ascii=False)
+        self.keep_copy(self.dz_path(), "deadzone")
 
     def set_dz(self, key, flex, ext):
         """화면에서 직접 고친 값."""
@@ -676,6 +730,7 @@ class Core:
         self.log_fp = open(self.log_path, "w", newline="", encoding="utf-8-sig")
         self.log_w = csv.writer(self.log_fp)
         self.log_w.writerow(header)
+        self.log_n = 0
         self.save_params()
 
     def save_params(self):
@@ -684,7 +739,7 @@ class Core:
             return
         try:
             with open(self.log_path[:-4] + ".params.json", "w", encoding="utf-8") as fp:
-                json.dump(dict(RP=self.RP, CP=self.CP, LP={k: v for k, v in self.LP.items() if isinstance(v, (int, float, str, bool, dict))}), fp, indent=1, ensure_ascii=False)
+                json.dump(dict(session=self.session, rewire=self.rewire, RP=self.RP, CP=self.CP, LP={k: v for k, v in self.LP.items() if isinstance(v, (int, float, str, bool, dict))}), fp, indent=1, ensure_ascii=False)
         except OSError:
             pass
 
@@ -697,6 +752,9 @@ class Core:
     def write(self, row):
         if self.log_w:
             self.log_w.writerow([f"{v:.4f}" if isinstance(v, float) else v for v in row])
+            self.log_n += 1
+            if self.log_n % 200 == 0:                         # 약 2 초마다 디스크로 (프로그램이 갑자기 꺼져도 그 전까지는 남도록)
+                self.log_fp.flush()
 
     # ── 공통 ──
     def start(self):
@@ -1117,6 +1175,7 @@ class Core:
     def finish_calib(self):
         c = self.cal
         u = c["u"]
+        res_path = (self.log_path[:-4] + ".result.txt") if self.log_fp else None
         self.close_log()
         lines = [f"■ {u.label}", "회 | 편 자세 | 최대 굽힘 | 폄 뒤 | 남은 굽힘"] + [f"{a:2d} | {b:6.0f}° | {d:7.0f}° | {e:4.0f}° | {g:4.0f}%" for a, b, d, e, g in c["table"]]
         rec = c["holds"][int(self.CP["warmup"]):]
@@ -1152,6 +1211,12 @@ class Core:
             lines.append("저장: " + self.map_path(u.glove, u.fid))
             self.msg = f"{u.label} 캘리브레이션 끝"
         c["result"] = "\n".join(lines)
+        if res_path:                                          # 12/14 오전: 실패 이유가 화면에만 뜨고 남지 않았다 → 기록 옆에 글로 남긴다
+            try:
+                with open(res_path, "w", encoding="utf-8") as fp:
+                    fp.write(time.strftime("%Y-%m-%d %H:%M:%S") + (f"  참가자 {self.session}" if self.session else "") + "\n" + c["result"] + "\n")
+            except OSError:
+                pass
         self.cal_result = (self.cal_result + "\n\n" if self.cal_result else "") + c["result"]
         self.report = self.cal_result
         if self.cal_queue and m is not None:
