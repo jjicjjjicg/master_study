@@ -1,0 +1,14 @@
+{
+ "mode": "real",
+ "gloves": {
+  "G1": "H2",
+  "G2": "H1"
+ },
+ "patient": "G2",
+ "fingers": [
+  "T",
+  "I",
+  "M"
+ ],
+ "vision": "new"
+}

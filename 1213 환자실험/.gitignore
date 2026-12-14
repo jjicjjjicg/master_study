@@ -1,6 +1,12 @@
 # simulation outputs and local settings (kept local)
 sim_out/
 settings.json
-# recordings and per-person calibration maps stay on this PC (participant data)
-logs/
-maps/
+# recordings: only the 2026-12-14 patient sessions (coded P1 / P2, no names) are uploaded; development recordings stay on this PC
+logs/*
+!logs/README.md
+!logs/P1/
+!logs/P2/
+# working calibration maps stay on this PC (copies used in a session are kept inside logs/<code>/maps)
+/maps/
+# vision recordings (camera views of participants' hands)
+results/
