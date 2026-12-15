@@ -234,27 +234,35 @@ ax.set_xlabel("떨림의 빠르기 [Hz]  (1초에 흔들리는 횟수)"); ax.set
 ax.legend(fontsize=9, loc="upper right", title="선 하나 = 그 K 범위의 기록 전체", title_fontsize=8.5); ax.set_ylim(0.5, 6e4)
 save(fig, 4, "fig4d_spectrum.png")
 
-rest = []
+# 4b: 손가락이 멈춘 자리. 진한 점 = 0.8초 넘게 멈춘 구간, 옅은 점 = 기준을 느슨하게 잡아(0.4초 이상, 속도 0.10/s 미만) 더 찾은 순간 (참고)
+rest, brief = [], []
 for dd, nm in ((d1, 1), (d2, 2)):
     dt_ = dd.dt.median(); fs = 1 / dt_
     b, a = signal.butter(2, 1.5 / (fs / 2)); qs = signal.filtfilt(b, a, dd[f"{G}_q"].values); v = np.gradient(qs, dt_)
-    still = pd.Series(np.abs(v)).rolling(int(0.5 * fs), center=True, min_periods=1).max().values < 0.06
-    dd["qs"], dd["still"] = qs, still
-    run = (dd.still != dd.still.shift()).cumsum()
-    for _, y in dd[dd.still & (dd.K > 0)].groupby(run):
-        if len(y) * dt_ >= 0.8 and y.K.nunique() == 1:
-            rest.append(dict(run=nm, K=float(y.K.iloc[0]), q=float(np.median(y.qs)), seconds=float(len(y) * dt_)))
-rest = pd.DataFrame(rest)
-fig, ax = plt.subplots(figsize=(6.4, 3.9))
+    vmax = pd.Series(np.abs(v)).rolling(int(0.5 * fs), center=True, min_periods=1).max().values
+    dd["qs"] = qs
+
+    def stops(thr, mind):
+        still = pd.Series(vmax < thr, index=dd.index); run = (still != still.shift()).cumsum(); out = []
+        for _, y in dd[still & (dd.K > 0)].groupby(run):
+            if len(y) * dt_ >= mind and y.K.nunique() == 1:
+                out.append(dict(run=nm, K=float(y.K.iloc[0]), q=float(np.median(y.qs)), seconds=float(len(y) * dt_), t0=float(y.t.iloc[0]), t1=float(y.t.iloc[-1])))
+        return out
+    long_ = stops(0.06, 0.8); rest += long_
+    brief += [s_ for s_ in stops(0.10, 0.4) if not any(s_["t0"] <= l["t1"] and l["t0"] <= s_["t1"] for l in long_)]
+rest = pd.DataFrame(rest); brief = pd.DataFrame(brief)
+fig, ax = plt.subplots(figsize=(7.0, 4.8))
 Ks = np.linspace(1, 41, 200)
 ax.axhline(0.5, color=INK, lw=1.2, ls="--", label="상대(가상 환자)의 굽힘 0.5")
 ax.plot(Ks, np.clip(0.5 - 0.02 - F_START / Ks, 0, None), color=C2, lw=2, label=f"예상: 스프링 힘이 {F_START:.1f} N (실험 3) 이 될 때까지만 따라감")
-for nm, mk, kw, lab in ((1, "o", dict(color=C1), "점 하나 = 힘을 빼고 0.8초 넘게 멈춘 구간 하나 (1차 실행)"), (2, "s", dict(mfc="white", mec=C1, mew=1.8), "네모 = 같은 것, 2차 실행")):
-    y = rest[rest.run == nm]; ax.plot(y.K, y.q, mk, ms=6, label=lab, **kw)
-ax.set_xlabel(XK); ax.set_ylabel("손가락이 멈춘 굽힘 정도 q\n(0 = 폄, 1 = 최대 굽힘)"); ax.set_title("K 에 따라 손가락이 따라가서 멈춘 자리 (검지)"); ax.set_ylim(-0.15, 0.75); ax.set_xlim(0, 42)
-ax.legend(fontsize=8.5, loc="upper left")
-save(fig, 4, "fig4b_rest_position.png")
-R["4_K_range"] = dict(run1=k1.round(2).to_dict("records"), run2=k2.round(2).to_dict("records"), rest=rest.round(3).to_dict("records"))
+ax.plot(brief.K, brief.q, "o", ms=5, mfc="none", mec=FAINT, mew=1.3, label="옅은 동그라미 = 잠깐(0.4초 이상) 거의 멈춘 순간 (참고: 스스로 멈춘 것일 수 있음)")
+for nm, mk, kw, lab in ((1, "o", dict(color=C1), "진한 점 = 손가락이 0.8초 넘게 멈춰 있던 구간 하나 (1차 실행)"), (2, "s", dict(mfc="white", mec=C1, mew=1.8), "네모 = 같은 것, 2차 실행")):
+    y = rest[rest.run == nm]; ax.plot(y.K, y.q, mk, ms=6.5, label=lab, **kw)
+ax.set_xlabel(XK); ax.set_ylabel("손가락이 멈춘 굽힘 정도 q\n(0 = 폄, 1 = 최대 굽힘)"); ax.set_title("K 에 따라 손가락이 멈춘 자리 (검지)"); ax.set_ylim(-0.15, 0.75); ax.set_xlim(0, 42)
+ax.legend(fontsize=8.5, loc="upper center", bbox_to_anchor=(0.5, -0.2), ncol=1, frameon=False)
+fig.text(0.5, 0.012, "K 마다 따로 잰 것이 아니다. 자유롭게 움직인 기록에서 손가락이 멈춘 순간만 골랐기 때문에, 멈춘 적이 없는 K 에는 점이 없다.", ha="center", fontsize=8.3, color=MUTE)
+fig.tight_layout(rect=(0, 0.03, 1, 1)); fig.savefig(os.path.join(HERE, DIRS[4], "fig4b_rest_position.png")); plt.close(fig)
+R["4_K_range"] = dict(run1=k1.round(2).to_dict("records"), run2=k2.round(2).to_dict("records"), rest=rest.round(3).to_dict("records"), rest_brief=brief.round(3).to_dict("records"))
 
 # ───────────────────────── 5. K 와 손끝 접촉힘 (로드셀)
 t = csv(RES, "f1_press_20261208_100713", "press_trials.csv")
