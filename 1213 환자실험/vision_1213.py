@@ -7,6 +7,12 @@ vision_1213.py — step4_finger_bend_3d_v2.py 를 복사해 고친 것 (2026-12-
         → 한 손만 보이면 한 손만 잡는다. 예전 방식(화면을 좌우로 나눠 두 손에 나눠 줌)은 --loose-hands.
     (c) 카메라·손 모델·색 샘플·보정값은 "1129 비전모터통합" 폴더의 것을 그대로 불러 쓴다 (이 파일만 새 폴더에 있음).
     (d) 점검용: --test-shot 파일.png --test-sec 초  → 그 시간 뒤 화면을 그림 파일로 남기고 끝냄.
+  2026-12-16 에 바뀐 것  (코드 안의 "(1216)" 표시)
+    (e) PIP 마커를 다른 색으로 구분 (--pip-colors, 기본 auto): 엄지 IP = 주황, 검지 PIP = 연두, 중지 PIP = 청보라.
+        세 색의 샘플이 모든 카메라에 있으면 자동으로 켜지고 (color_sample_1216.py 로 찍음), 없으면 예전 방식(검은 띠) 그대로.
+        켜지면 손가락 색 마커는 엄지 핑크 2 · 검지 파랑 3 · 중지 노랑 3 개를 찾고, 검은 띠는 보지 않는다. 손 모델 = pip_color.PipHandModel.
+    (f) 녹화 폴더를 모터 프로그램이 정해 줄 수 있음 (rec_start 의 "dir") → 참가자 기록 폴더 아래에 같이 저장.
+        디스크 남은 공간이 적으면 카메라 원본(1분에 약 1 GB)은 저장하지 않고, 아주 적으면 녹화를 시작하지 않는다.
 
 step4_finger_bend_3d_v2.py — step4_finger_bend_3d.py 의 시험판 (2026-12-02). 원본은 그대로 둔다.
   v2 에서 바뀐 것
@@ -82,11 +88,12 @@ sys.path.insert(0, str(OLD_DIR))
 import numpy as np
 import pyrealsense2 as rs
 
+import pip_markers                               # (1216) 마커 색 목록에 주황·연두·청보라를 덧붙임 (카메라 자식 프로세스에도). step1/step2 보다 먼저
 from common_camera import FONT, HERE, RSCamera, cv2, list_devices, make_mask
 from common_camera_proc import ProcCamera
 from common_hand_geom_v2 import FINGERS, HINGE_FINGERS, HandModel, cross3, finite, fuse, side_profile, triangulate, unit
 from step1_color_sample import DATA_DIR, DRAW
-from thumb_gate import GatedHandModel           # (12-13) 엄지: 띠 점수 한두 프레임으로는 TIP-IP-MCP 순서를 안 바꿈
+from pip_color import PipHandModel              # (1216) thumb_gate.GatedHandModel(12-13, 엄지 순서 문턱) + PIP 색 규칙. pip_on = False 면 예전과 같음
 from step2_marker_check import (MARKER_KEYS, analyze, colorize, draw_workspace, grid_layout, load_ranges, load_workspace,
                                 put, shape_metrics, shape_ok, workspace_mask)
 from step3_stereo_calib import CALIB_DIR, pick
@@ -95,6 +102,8 @@ from vision_link import CommandListener, VisionSender, _clean
 RESULT_DIR = HERE / "results"
 ROM_PATH = RESULT_DIR / "bend_rom.json"
 REC_FPS = 15
+FRAMES_MIN_GB = 20.0      # (1216) 디스크 남은 공간이 이보다 적으면 녹화할 때 카메라 원본(1분에 약 1 GB)은 저장하지 않음
+REC_MIN_MB = 300.0        # (1216) 이보다 적으면 녹화를 시작하지 않음
 RENDER_FPS = 8            # 화면 그리기 최대 횟수/초 (각도 계산·CSV 는 카메라 프레임마다). --render-fps 로 바꿈.
 #                           2026-12-05 측정: 화면을 그리는 동안 각도 계산 스레드가 밀린다 (같은 파이썬 프로세스).
 #                           15 → 각도 32회/초·지연 66 ms,  8 → 44회/초·40 ms,  5 → 57회/초·36 ms,  1 → 69회/초·31 ms
@@ -254,7 +263,11 @@ def main():
     ap.add_argument("--depth-res", default="848x480",
                     help="depth 해상도. D455 는 해상도가 클수록 가까운 거리를 못 잼 (1280x720 이면 약 52cm 이내 측정 불가). "
                          "손이 D455 에 더 가까우면 640x360")
-    ap.add_argument("--data-dir", default=str(DATA_DIR))
+    ap.add_argument("--data-dir", default=str(pip_markers.default_data_dir()),
+                    help="색 샘플 폴더. 기본: 이 폴더의 color_select (새 PIP 색까지 찍은 것)가 있으면 그것, 없으면 1129 폴더의 것")
+    ap.add_argument("--pip-colors", choices=["auto", "on", "off"], default="auto",
+                    help="(1216) PIP 마커를 다른 색으로 구분: 엄지 IP 주황 · 검지 PIP 연두 · 중지 PIP 청보라. "
+                         "auto = 세 색 샘플이 모든 카메라에 있으면 켬, off = 예전 방식(한 손가락 한 색 + 검은 띠)")
     ap.add_argument("--back-color", default="",
                     help="손등 기준 마커 색 (red/green/purple: step1 에서 샘플 찍은 색). 손가락 마커처럼 동그란 마커 1개로 "
                          "추적·삼각측량. 없으면 MCP 각도 없음.  white = 흰 동그라미 찾기 (흰 소매·책상에 잘 속음, 비추천)")
@@ -365,10 +378,30 @@ def main():
                 if k not in ranges[s]]
         if miss:
             print(f"  ⚠ {s}: 샘플 없는 색 {miss} → step1 에서 이 카메라로 찍기")
+    # (1216) PIP 색: 세 색의 샘플이 모든 카메라에 있어야 켠다 (한 카메라에만 있으면 그 마커는 삼각측량이 안 됨)
+    pip_of = dict(pip_markers.PIP_COLOR)                  # 손가락 → PIP 마커 색
+    pip_cols = [pip_of[f["key"]] for f in FINGERS if f["key"] in pip_of]
+    pip_miss = {s: [k for k in pip_cols if k not in ranges[s]] for s in serials}
+    pip_use = args.pip_colors == "on" or (args.pip_colors == "auto" and not any(pip_miss.values()))
+    if pip_use and any(all(k in pip_miss[s] for s in serials) for k in pip_cols):
+        print("PIP 색(주황·연두·청보라) 샘플이 없는 색이 있음 → color_sample_1216.py (run_color_sample.bat) 로 먼저 찍기:",
+              {s: v for s, v in pip_miss.items() if v})
+        return
+    if pip_use:
+        print("PIP 색 구분 켬: " + ", ".join(f"{pip_markers.PIP_NAME[f['key']]} = {pip_of[f['key']]}" for f in FINGERS if f["key"] in pip_of)
+              + "   (손가락 색 마커는 엄지 2 · 검지 3 · 중지 3 개, 검은 띠는 안 봄)")
+        for s, v in pip_miss.items():
+            if v:
+                print(f"  ⚠ {s}: PIP 색 샘플 없음 {v} → 이 카메라는 그 마커를 못 봄")
+    else:
+        why = "--pip-colors off" if args.pip_colors == "off" else f"샘플이 없는 카메라가 있음 { {s: v for s, v in pip_miss.items() if v} }"
+        print(f"PIP 색 구분 끔 ({why}) → 예전 방식: 한 손가락 한 색" + ("" if args.pip_colors == "off" else "  [새 마커를 붙였다면 run_color_sample.bat 로 세 색을 찍기]"))
+        pip_cols = []
     back_marker = bool(args.back_color) and args.back_color in MARKER_KEYS and not args.back_tape
     all_backs = back_cols if back_cols else ([args.back_color] if back_marker else [])
-    on = {k: k in finger_colors or (back_marker and k in all_backs) for k in MARKER_KEYS}
-    per_hand = {f["color"]: f["n"] for f in FINGERS}
+    on = {k: k in finger_colors or k in pip_cols or (back_marker and k in all_backs) for k in MARKER_KEYS}
+    per_hand = {f["color"]: f["n"] - (1 if (pip_use and f["key"] in pip_of) else 0) for f in FINGERS}
+    per_hand.update({k: 1 for k in pip_cols})             # PIP 색 마커는 손 하나에 하나씩
     if back_marker:
         per_hand[args.back_color] = 1                     # 손 하나에 손등 마커 1개
     # 2D 에서 색마다 고르는 개수 = 손 마커 수 그대로. 배경의 꾸준한 가짜 점이 진짜 마커 자리를 뺏지 않게,
@@ -381,11 +414,11 @@ def main():
                 expect[s][k] = 1 + SPARE
     back_owner = {c_: i for i, c_ in enumerate(back_cols)} if back_cols else {}     # 손등 색 → 손 번호
     strict_back = bool(back_cols) and len(back_cols) > 1 and not args.loose_hands  # (1213) 손등 마커가 보이는 손만 잡음
-    band_use = args.band is not None or args.band_check is not None                 # 검은 띠(PIP 표시) 찾기
+    band_use = (args.band is not None or args.band_check is not None) and not pip_use   # 검은 띠(PIP 표시) 찾기. (1216) PIP 색을 쓰면 안 봄
     band_hands = (args.band if args.band is not None else args.band_check) or [h["name"] for h in hands] if band_use else []
     cfg = {s: dict(filter=True, circ=args.circ_ref if s == s_ref else args.circ, px=args.px_range, size=0, max_depth=0, stable=args.stable,
                    hold=args.hold, xyz=True, expect=expect[s], band=band_use, band_skip=tuple(all_backs)) for s in serials}
-    if args.band_check is not None:
+    if args.band_check is not None and not pip_use:
         import common_hand_geom_v2 as _G
         _G.BAND_ENFORCE = False
         print("검은 띠(PIP 표시): 세기만 함 (--band-check). 순서 정하는 데는 안 씀")
@@ -444,15 +477,18 @@ def main():
     else:
         to_disp = lambda X: X
         up, fwd = np.array([0, -1.0, 0]), np.array([0, 0, 1.0])
-    models = [GatedHandModel(h["name"], smooth=args.smooth, hold=args.hold3d) for h in hands]
+    models = [PipHandModel(h["name"], smooth=args.smooth, hold=args.hold3d) for h in hands]
     for m_ in models:
         m_.gate_on = not args.no_thumb_gate
+        m_.pip_on = pip_use                                # (1216) PIP 색 규칙
     for h, m_ in zip(hands, models):
-        m_.band_on = h["name"] in band_hands               # 띠가 있는 장갑을 낀 손만
+        m_.band_on = pip_use or h["name"] in band_hands     # 띠가 있는 장갑을 낀 손만 (PIP 색을 쓰면 그 색 점이 '띠' 역할)
     if band_use:
         print("  띠가 있는 손:", ", ".join(band_hands))
     fitter = None
-    if args.fit:
+    if args.fit and pip_use:
+        print("--fit 는 PIP 색 구분과 같이 못 씀 → 끔")
+    elif args.fit:
         if back_cols and len(back_cols) == len(hands):
             import hand_fit
             fitter = hand_fit.MultiFit([h["name"] for h in hands], back_cols)
@@ -665,7 +701,7 @@ def main():
     def update_models():
         now = time.time()
         obs = {c.serial: observations(c) for c in cams}
-        per = [{k: [] for k in finger_colors + ([args.back_color] if back_marker else [])} for _ in hands]
+        per = [{k: [] for k in finger_colors + pip_cols + ([args.back_color] if back_marker else [])} for _ in hands]
         backs = [[] for _ in hands]
         centers = [last_center[i][0] if (last_center[i][0] is not None and now - last_center[i][1] < 1.0) else None
                    for i in range(len(hands))]
@@ -715,8 +751,8 @@ def main():
                     backs[i].append(p)
         for i, m in enumerate(models):
             fr = {k: fuse(L) for k, L in per[i].items()}
-            fused = {k: v[0] for k, v in fr.items() if k in finger_colors}
-            rays = {k: v[1] for k, v in fr.items() if k in finger_colors}
+            fused = {k: v[0] for k, v in fr.items() if k in finger_colors or k in pip_cols}     # (1216) PIP 색은 색별로 따로 합친 뒤 모델에 넘김
+            rays = {k: v[1] for k, v in fr.items() if k in finger_colors or k in pip_cols}
             if back_cols:
                 back = back_now[i]
             elif back_marker:                                 # 손등 마커: 삼각측량 점 우선, 손 중심에 가까운 것
@@ -941,7 +977,8 @@ def main():
             (x0 + 8, y0 + int(24 * tf / 0.6)), tf, (120, 255, 120) if lk else (255, 255, 255), 2 if tf > 0.7 else 1)
         if m.band_on:                                       # 검은 띠가 보인 마커가 PIP 칸에 들어간 비율 (횟수)
             bs = "  ".join(f"{FINGER_SHORT[k_]} {100 * s_:.0f}% ({n_})" for k_ in ("thumb", "index", "middle") for s_, n_ in [m.band_share(k_)] if s_ is not None)
-            put1(img, "band in place (Th=MCP, In/Mi=PIP): " + (bs or "not seen yet"), (x0 + 8, y0 + int(46 * tf / 0.6)), tf * 0.8, (200, 230, 255), 1)
+            put1(img, ("PIP color in PIP slot: " if pip_use else "band in place (Th=MCP, In/Mi=PIP): ") + (bs or "not seen yet"),
+                 (x0 + 8, y0 + int(46 * tf / 0.6)), tf * 0.8, (200, 230, 255), 1)
         mk_ = (st.get("mk") or [None] * len(hands))[i]         # (1213) 마커 상태 줄
         if mk_ is not None:
             lost = lost_names(mk_)
@@ -994,9 +1031,10 @@ def main():
                     continue
                 held = m.src[f["key"]][f["n"] - 1 - j] in ("hold", "est")   # 안 보여서 추정 중인 마커 → 회색 테두리
                 cv2.circle(img, pr(p), lw + 3, (255, 255, 255) if not held else (120, 120, 120), -1, cv2.LINE_AA)
-                cv2.circle(img, pr(p), lw + 1, DRAW[f["color"]], -1, cv2.LINE_AA)
+                is_pip = pip_use and f["key"] in pip_of and j == 1                    # (1216) PIP(엄지 IP) 칸은 그 마커 색으로
+                cv2.circle(img, pr(p), lw + 1, DRAW[pip_of[f["key"]]] if is_pip else DRAW[f["color"]], -1, cv2.LINE_AA)
                 put1(img, (f["joints"] + ["TIP"])[j], (pr(p)[0] + 8, pr(p)[1] + 12), tf * 0.6, (170, 200, 170), 1)   # 마커 이름 (뿌리→손끝)
-                if m.band_now[f["key"]] == f["n"] - 1 - j:   # 이번 프레임에 검은 띠가 보인 마커 → 검은 고리
+                if not pip_use and m.band_now[f["key"]] == f["n"] - 1 - j:   # 이번 프레임에 검은 띠가 보인 마커 → 검은 고리
                     cv2.circle(img, pr(p), lw + 6, (0, 0, 0), 2, cv2.LINE_AA)
                     cv2.circle(img, pr(p), lw + 8, (255, 255, 255), 1, cv2.LINE_AA)
                 if j < len(rel) and np.isfinite(rel[j]):
@@ -1215,15 +1253,35 @@ def main():
                 st["msg"] = (f"fusion error: {e}", time.time())
                 time.sleep(0.05)
 
-    def start_rec(name=None):
+    def start_rec(name=None, out_dir=None):
         """녹화 시작 → results/<이름>/ : bend.csv(각도·3D), raw_obs.jsonl(카메라별 마커), screen.mp4(화면),
-        카메라별 원본(cam_*.mp4, depth_*/, frames_*.jsonl, camera_*.json), meta.json"""
+        카메라별 원본(cam_*.mp4, depth_*/, frames_*.jsonl, camera_*.json), meta.json
+        (1216) out_dir 을 주면 results 대신 그 폴더 아래에 (모터 프로그램이 참가자 기록 폴더를 알려 줌).
+               디스크 남은 공간: FRAMES_MIN_GB 미만이면 카메라 원본은 저장 안 함, REC_MIN_MB 미만이면 녹화하지 않음."""
         nonlocal rec
         if rec is not None:
             return
-        d = RESULT_DIR / (name or f"rec_{datetime.now():%Y%m%d_%H%M%S}")
+        root = RESULT_DIR
+        if out_dir:
+            try:
+                root = Path(out_dir)
+                root.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                print("녹화 폴더를 만들 수 없음:", out_dir, e, "→ results 에 저장")
+                root = RESULT_DIR
+        d = root / (name or f"rec_{datetime.now():%Y%m%d_%H%M%S}")
         if d.exists():
-            d = RESULT_DIR / f"{d.name}_{datetime.now():%H%M%S}"
+            d = root / f"{d.name}_{datetime.now():%H%M%S}"
+        try:
+            free_mb = shutil.disk_usage(str(root if root.exists() else HERE)).free / 1e6
+        except OSError:
+            free_mb = float("inf")
+        if free_mb < REC_MIN_MB:
+            say(f"REC NOT started: disk almost full ({free_mb:.0f} MB left)")
+            return
+        st["rec_frames"] = bool(use_proc and not args.no_frames and free_mb >= FRAMES_MIN_GB * 1000)
+        if use_proc and not args.no_frames and not st["rec_frames"]:
+            print(f"디스크 남은 공간 {free_mb / 1000:.1f} GB < {FRAMES_MIN_GB:.0f} GB → 이번 녹화는 카메라 원본(영상·depth)을 저장하지 않음 (각도·마커 좌표·화면 영상만)")
         d.mkdir(parents=True, exist_ok=True)
         size = st.get("canvas_size") or (1600, 900)
         tmpv = Path(tempfile.gettempdir()) / f"bend_{int(time.time() * 1000)}.mp4"     # 한글 경로는 VideoWriter 가 못 씀
@@ -1234,16 +1292,18 @@ def main():
         raw = open(d / "raw_obs.jsonl", "w", encoding="utf-8")
         meta = dict(name=d.name, start_unix_time_s=time.time(), start=f"{datetime.now():%Y-%m-%d %H:%M:%S}",
                     hands=[h["name"] for h in hands], ref_camera=s_ref, cameras=serials, coordinate="world" if world else "D455",
-                    color_res=[W, H], depth_res=[DW, DH], angle_def=ANGLE_DEF, rom=rom, frames_saved=bool(use_proc and not args.no_frames),
+                    color_res=[W, H], depth_res=[DW, DH], angle_def=ANGLE_DEF, rom=rom, frames_saved=bool(st.get("rec_frames")),
+                    pip_colors=({f["key"]: pip_of[f["key"]] for f in FINGERS if f["key"] in pip_of} if pip_use else {}),
+                    finger_colors={f["key"]: f["color"] for f in FINGERS}, back_colors=back_cols or ([args.back_color] if args.back_color else []),
                     pose_to_ref={s_: dict(R=np.asarray(R_).tolist(), t_mm=np.asarray(t_).tolist()) for s_, (R_, t_) in pose.items()},
                     note="X_ref(mm) = R @ X_cam + t.  bend.csv 의 unix_time_s / frames_*.jsonl 의 t 는 같은 PC 시계")
         (d / "meta.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding="utf-8")
-        if use_proc and not args.no_frames:
+        if st.get("rec_frames"):
             for c in cams:
                 c.set_rec(d, args.depth_every)
         with io_lock:
             rec = dict(dir=d, tmp=tmpv, writer=wr, size=size, t0=time.time(), n=0, fh=fh, csv=cw, raw=raw)
-        say(f"REC start -> results/{d.name}" + ("" if wr.isOpened() else "  (screen video failed)"))
+        say(f"REC start -> {root.name}/{d.name}" + ("" if wr.isOpened() else "  (screen video failed)") + ("" if st.get("rec_frames") or args.no_frames or not use_proc else "  (no camera frames: disk)"))
 
     def stop_rec():
         nonlocal rec
@@ -1251,7 +1311,7 @@ def main():
             return
         with io_lock:
             old_rec, rec = rec, None
-        if use_proc and not args.no_frames:
+        if st.get("rec_frames"):
             for c in cams:
                 c.set_rec(None)
         old_rec["writer"].release()
@@ -1259,7 +1319,7 @@ def main():
         old_rec["raw"].close()
         if old_rec["n"]:
             shutil.move(str(old_rec["tmp"]), str(old_rec["dir"] / "screen.mp4"))
-        say(f"REC saved results/{old_rec['dir'].name} ({time.time() - old_rec['t0']:.1f}s)")
+        say(f"REC saved {old_rec['dir'].parent.name}/{old_rec['dir'].name} ({time.time() - old_rec['t0']:.1f}s)")
 
     st["run"] = True
     st["t_start"] = time.time()
@@ -1361,7 +1421,7 @@ def main():
             for msg in (cmdl.poll() if cmdl is not None else []):      # 모터 프로그램의 '기록 시작/정지'
                 if msg["cmd"] == "rec_start":
                     stop_rec()
-                    start_rec(msg.get("name"))
+                    start_rec(msg.get("name"), msg.get("dir"))        # (1216) dir = 모터 프로그램이 정한 저장 폴더
                 elif msg["cmd"] == "rec_stop":
                     stop_rec()
             k = cv2.waitKey(1) & 0xFF
