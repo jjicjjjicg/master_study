@@ -31,6 +31,7 @@ import csv
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import sys
@@ -46,7 +47,7 @@ for _p in (OLD, V2):
         sys.path.insert(0, _p)
 import bilateral_sd as sd          # noqa: E402
 import glove_v2 as g2              # noqa: E402
-from vision_link import JOINTS     # noqa: E402
+from vision_link import JOINTS, send_command     # noqa: E402
 
 NAMES = g2.NAMES                   # {"T": "엄지", "I": "검지", "M": "중지"}
 QS = g2.QS
@@ -60,6 +61,8 @@ DZ_DQ = 0.05                       # 굽힘이 범위의 5 % 넘게 변하고 �
 DZ_LIMIT = (0.3, 7.0)              # 이 밖의 값은 잘못 잰 것으로 보고 쓰지 않는다
 F_ENG, QD_LEAD = 0.4, 0.15         # 데드존 보상: |F| 가 0.4 N 이면 76 % 가 들어감 / 손가락이 F 반대로 이보다 빨리 움직이면 보상 0  (bilateral_vsd 와 같은 값)
 
+DISK_WARN_MB = 2000.0              # MB   기록 폴더가 있는 디스크의 남은 공간이 이보다 적으면 화면에 경고 (12/16)
+VISION_REC = True                  #      기록을 시작할 때마다 비전 프로그램도 같은 이름으로 녹화 (각도·마커 좌표. 12/16)
 JOG_TMAX = 10.0                    # N    ① 동작 확인에서 당기는 힘의 한계 (12/14 낮: 6 → 10. 굽은 손은 4~5.5 N 으로 덜 펴져서)
 # (12/14 낮) 모터를 옮겨 단 장갑: 중지의 굽힘 텐던은 엄지 FLEX 모터에, 폄 텐던은 검지 EXT 모터에 달려 있다.
 #   배선 표(1129 폴더 motor_glove_cal.MOTOR_SPECS)는 고치지 않고, 프로그램을 켤 때 그 장갑의 '중지' 자리에 두 모터의 배선을 끼워 넣는다.
@@ -568,13 +571,17 @@ class Core:
         self.sim = bool(cfg.sim)
         base = os.path.join(HERE, "sim_out") if self.sim else HERE          # 가상 실행은 실제 지도·기록을 건드리지 않는다
         self.map_dir, self.log_dir = os.path.join(base, "maps"), os.path.join(base, "logs")
-        # 참가자 코드 (12/14 추가): 주면 기록이 logs/<코드>/ 에 모이고, 지도·데드존을 저장할 때마다 logs/<코드>/maps/ 에 사본이 남는다.
+        # 참가자 이름 또는 코드 (12/14 추가, 12/16 부터 한글 이름도): 주면 기록이 logs/<이름>/ 에 모이고 파일 이름 앞에 붙는다 (log_stem).
+        #   지도·데드존을 저장할 때마다 logs/<이름>/maps/ 에 사본이 남는다.
         #   환자 장갑의 지도는 '이 참가자 코드로 만든 것' 만 읽는다 → 앞 사람의 지도가 남아 있어도 쓰지 않는다 (캘리브레이션을 새로 해야 함)
         self.session = "".join(ch for ch in str(getattr(cfg, "session", "") or "") if ch.isalnum() or ch in "_-")
         if self.session:
             self.log_dir = os.path.join(self.log_dir, self.session)
         self.skipped = []                                     # 다른 참가자의 것이라 읽지 않은 지도
         self.log_n = 0
+        self.vis_rec = ""                                     # 비전 프로그램에 녹화를 시켜 둔 기록 이름 (없으면 "")
+        self.disk_free_mb, self.log_error = None, ""          # 디스크 남은 공간 [MB] / 기록 쓰기 실패 내용
+        self.disk_check()
         if len({h for _, h in cfg.gloves}) != len(cfg.gloves) or len({g for g, _ in cfg.gloves}) != len(cfg.gloves):
             raise ValueError("장갑마다 서로 다른 비전 손(H1/H2)을 골라야 합니다")
         if self.sim and not hasattr(sd.SimRig, "FRICS"):
@@ -721,17 +728,80 @@ class Core:
             u.dz = [clamp(float(flex), 0.0, DZ_LIMIT[1]), clamp(float(ext), 0.0, DZ_LIMIT[1])]
             self.save_dz(u, "직접 입력")
 
+    def log_stem(self, name):
+        """기록 파일 이름 (확장자 없이, 12/16):  <참가자>_<실험>_trial_<n>_<날짜_시각>
+        예) 홍길동_calib_G1_M_trial_2_20261216_143012.  n = 이 참가자 폴더에 있는 같은 실험 기록의 가장 큰 번호 + 1
+        (프로그램을 껐다 켜도 이어서 센다). 참가자 칸을 비우면 noname."""
+        who = self.session or "noname"
+        pat = re.compile("^" + re.escape(f"{who}_{name}_trial_") + r"(\d+)_\d{8}_\d{6}\.csv$")
+        n = 0
+        try:
+            for fn in os.listdir(self.log_dir):
+                m = pat.match(fn)
+                if m:
+                    n = max(n, int(m.group(1)))
+        except OSError:
+            pass
+        return f"{who}_{name}_trial_{n + 1}_" + time.strftime("%Y%m%d_%H%M%S")
+
+    def disk_check(self):
+        """기록 폴더가 있는 디스크의 남은 공간 [MB] 을 재 둔다 (화면이 DISK_WARN_MB 아래면 경고를 띄움)."""
+        d = self.log_dir
+        while d and not os.path.isdir(d):
+            d = os.path.dirname(d)
+        try:
+            self.disk_free_mb = shutil.disk_usage(d or HERE).free / 1e6
+        except OSError:
+            self.disk_free_mb = None
+        if self.disk_free_mb is not None and self.disk_free_mb < DISK_WARN_MB:
+            print(f"⚠ 디스크 남은 공간 {self.disk_free_mb:.0f} MB — 기록이 중간에 끊길 수 있습니다. 공간을 비워 주세요.")
+        return self.disk_free_mb
+
+    def vision_rec(self, stem):
+        """비전 프로그램에 녹화 시작(stem = 기록 이름) / 정지(None) 를 알린다 (12/16).
+        새 비전(vision_1213)은 <기록 폴더>/vision/<기록 이름>/ 에 bend.csv(프레임마다 마커 3D·관절 각도), raw_obs.jsonl, screen.mp4 를 남긴다
+        (디스크에 여유가 있으면 카메라 원본도). 기존 비전은 1129 폴더의 results/<기록 이름>/ 에 남긴다.
+        비전이 꺼져 있으면 아무 일도 일어나지 않는다. 가상 실행에서는 보내지 않는다."""
+        if self.sim or not VISION_REC:
+            return
+        if stem:
+            if send_command("rec_start", name=stem, dir=os.path.join(self.log_dir, "vision")):
+                self.vis_rec = stem
+        elif self.vis_rec:
+            send_command("rec_stop")
+            self.vis_rec = ""
+
     def open_log(self, name, header):
         self.close_log()
         if getattr(self.cfg, "no_log", False):
             return
-        os.makedirs(self.log_dir, exist_ok=True)
-        self.log_path = os.path.join(self.log_dir, time.strftime("%Y%m%d_%H%M%S") + f"_{name}.csv")
-        self.log_fp = open(self.log_path, "w", newline="", encoding="utf-8-sig")
-        self.log_w = csv.writer(self.log_fp)
-        self.log_w.writerow(header)
+        self.log_error = ""
+        try:
+            os.makedirs(self.log_dir, exist_ok=True)
+            self.disk_check()
+            stem = self.log_stem(name)
+            self.log_path = os.path.join(self.log_dir, stem + ".csv")
+            self.log_fp = open(self.log_path, "w", newline="", encoding="utf-8-sig")
+            self.log_w = csv.writer(self.log_fp)
+            self.log_w.writerow(header)
+        except OSError as e:                                  # 디스크가 가득 찼을 때 등: 기록 없이 동작은 계속
+            self.log_fail(e)
+            return
         self.log_n = 0
         self.save_params()
+        self.vision_rec(stem)
+
+    def log_fail(self, e):
+        """기록 파일을 쓰지 못함 → 기록만 닫고 제어는 계속한다. 화면 맨 위(창 제목)에 알린다."""
+        self.log_error = f"기록 저장 실패: {e}"
+        print("⚠", self.log_error)
+        try:
+            if self.log_fp:
+                self.log_fp.close()
+        except OSError:
+            pass
+        self.log_fp = self.log_w = None
+        self.vision_rec(None)
 
     def save_params(self):
         """기록 옆에 그때의 설정 값을 남긴다 (<기록>.params.json). 시작할 때와 끝날 때 쓴다 → 끝날 때의 값이 남는다."""
@@ -746,15 +816,23 @@ class Core:
     def close_log(self):
         if self.log_fp:
             self.save_params()
-            self.log_fp.close()
+            try:
+                self.log_fp.close()
+            except OSError as e:
+                self.log_error = f"기록 저장 실패: {e}"
+                print("⚠", self.log_error)
         self.log_fp = self.log_w = None
+        self.vision_rec(None)
 
     def write(self, row):
         if self.log_w:
-            self.log_w.writerow([f"{v:.4f}" if isinstance(v, float) else v for v in row])
-            self.log_n += 1
-            if self.log_n % 200 == 0:                         # 약 2 초마다 디스크로 (프로그램이 갑자기 꺼져도 그 전까지는 남도록)
-                self.log_fp.flush()
+            try:
+                self.log_w.writerow([f"{v:.4f}" if isinstance(v, float) else v for v in row])
+                self.log_n += 1
+                if self.log_n % 200 == 0:                     # 약 2 초마다 디스크로 (프로그램이 갑자기 꺼져도 그 전까지는 남도록)
+                    self.log_fp.flush()
+            except (OSError, ValueError) as e:                # 디스크가 가득 참 등 → 제어 스레드가 멈추지 않게
+                self.log_fail(e)
 
     # ── 공통 ──
     def start(self):

@@ -18,6 +18,7 @@ summarize_logs.py — 기록 폴더(logs/<참가자 코드>)의 CSV 를 읽어 �
 """
 import csv
 import glob
+import re
 import io
 import json
 import math
@@ -26,6 +27,7 @@ import sys
 
 MM_PER_DEG = 2 * math.pi * 3.8 / 360.0
 NAN = float("nan")
+NEW_NAME = re.compile(r"^(.+?)_((?:check|calib|deadzone|learn|free|exp|bilateral)(?:_.+?)?)_trial_(\d+)_(\d{8})_(\d{6})$")   # 12/16 부터의 기록 이름
 
 
 def fl(x):
@@ -73,7 +75,11 @@ def one_file(path):
     h, R = rows[0], rows[1:]
     ix = {c: i for i, c in enumerate(h)}
     stem = fname[:-4]
-    kind = stem.split("_", 2)[2]
+    m = NEW_NAME.match(stem)                                  # 12/16 부터: <참가자>_<실험>_trial_<n>_<날짜>_<시각>
+    if m:
+        who, kind, trial, stamp = m.group(1), m.group(2), int(m.group(3)), m.group(4) + "_" + m.group(5)
+    else:                                                     # 그 전: <날짜>_<시각>_<실험>
+        who, kind, trial, stamp = "", stem.split("_", 2)[2], "", stem[:15]
     P = {}
     try:
         with io.open(path[:-4] + ".params.json", encoding="utf-8") as fp:
@@ -87,8 +93,8 @@ def one_file(path):
         result = " / ".join(ln for ln in lines if ln.startswith(("실패", "저장", "지도")))
     except OSError:
         pass
-    rec = dict(file=fname, date=f"{stem[:4]}-{stem[4:6]}-{stem[6:8]}", start_time=f"{stem[9:11]}:{stem[11:13]}:{stem[13:15]}", kind=kind.split("_")[0],
-               rows=len(R), duration_s="", units="", session=P.get("session", ""), motor_rewire=" ".join(P.get("rewire", []) or []),
+    rec = dict(file=fname, date=f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}", start_time=f"{stamp[9:11]}:{stamp[11:13]}:{stamp[13:15]}", kind=kind.split("_")[0],
+               trial=trial, rows=len(R), duration_s="", units="", session=P.get("session", "") or who, motor_rewire=" ".join(P.get("rewire", []) or []),
                max_flex_cmd_N="", max_ext_cmd_N="", vision_valid_pct="", vision_deg_min="", vision_deg_max="", max_spool_speed_dps="", calib_result=result)
     segs = []
     if not R:
@@ -102,7 +108,7 @@ def one_file(path):
                 segs.append(seg_row(fname, "check", u, act, sr, ix, base))
         whole = [seg_row(fname, "check", u, "all", [r for r in R if r[ix["unit"]] == u], ix, base) for u in units]
     elif "phase" in ix and "cycle" in ix:                     # 캘리브레이션
-        units = ["_".join(stem.split("_")[3:5])]
+        units = ["_".join(kind.split("_")[1:3])]
         for (ph, cyc), sr in split(R, lambda r: (r[ix["phase"]], r[ix["cycle"]])):
             if len(sr) >= 5:
                 segs.append(seg_row(fname, "calib", units[0], f"{ph}#{cyc}", sr, ix, base))

@@ -991,7 +991,8 @@ class TabExperiment(TabBilateral):
             for k in keys:
                 mover = core.units[k].role == "치료사"
                 core.set_human(k, (lambda t: 0.0 if t < 6 else 0.4 - 0.3 * math.cos(2 * math.pi * 0.2 * (t - 6))) if mover else (lambda t: None))
-        if core.start_free(keys, link="pair", exp=dict(tag=f"{pid}_{cond}_b{block:02d}", cue=cue, reps=reps)):
+        tag = f"{cond}_b{block:02d}" if pid == core.session else f"{pid}_{cond}_b{block:02d}"     # 파일 이름 앞에 참가자 이름이 이미 붙는다 (12/16)
+        if core.start_free(keys, link="pair", exp=dict(tag=tag, cue=cue, reps=reps)):
             self.block.set(block + 1)
 
     def tick(self):
@@ -1026,7 +1027,9 @@ class App:
             who = f"참가자 {core.session} — " + who
         if core.rewire:
             who += f"   [{', '.join(core.rewire)} 중지 = 엄지 FLEX 모터 + 검지 EXT 모터]"
-        root.title(f"손 재활 장갑 통합 프로그램 (1213) — {who}" + ("   [가상 손가락 연습]" if cfg.sim else ("   [비전만 확인 — 모터를 쓰지 않음]" if cfg.no_motor else "")) + "      Space / Esc = 비상정지")
+        self.title0 = f"손 재활 장갑 통합 프로그램 (1213) — {who}" + ("   [가상 손가락 연습]" if cfg.sim else ("   [비전만 확인 — 모터를 쓰지 않음]" if cfg.no_motor else "")) + "      Space / Esc = 비상정지"
+        self.title_now = ""
+        root.title(self.title0)
         root.geometry("1400x860")
         for cls in ("TButton", "Button", "TCheckbutton", "Checkbutton", "TRadiobutton", "Radiobutton"):     # Space 는 비상정지에만 쓴다
             root.unbind_class(cls, "<Key-space>")
@@ -1088,6 +1091,14 @@ class App:
         self.status.set(("■ 정지: " + rig.estop_msg + "   →  '정지 해제'") if rig.estop else core.msg)
         self.status_lbl.config(bg="#fdecea" if rig.estop else ("#eef3fb" if core.mode == "idle" else "#e8f5e9"), fg=COL["bad"] if rig.estop else COL["ink"])
         self.info.set(f"제어 {rig.hz:4.0f} Hz   비전 {getattr(rig.rx, 'hz', 0):3.0f} Hz")
+        warn = ""                                             # (12/16) 기록이 안 남을 위험은 창 제목 맨 앞에 계속 보이게
+        if core.log_error:
+            warn = f"⚠ {core.log_error}   "
+        elif core.disk_free_mb is not None and core.disk_free_mb < C.DISK_WARN_MB and not getattr(self.cfg, "no_log", False):
+            warn = f"⚠ 디스크 남은 공간 {core.disk_free_mb / 1000:.1f} GB — 기록이 끊길 수 있음   "
+        if warn + self.title0 != self.title_now:
+            self.title_now = warn + self.title0
+            self.root.title(self.title_now)
         try:
             self.tabs[self.cur].tick()
             self.vpanel.tick()
@@ -1164,12 +1175,12 @@ def ask_config(saved):
     rew = {g: tk.BooleanVar(value=g in saved.get("rewire", [])) for g in ("G1", "G2")}
     err = tk.StringVar()
     r = 0
-    ttk.Label(fr, text="0. 참가자 코드", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w")
+    ttk.Label(fr, text="0. 참가자 이름 (또는 코드)", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w")
     r += 1
     box0 = ttk.Frame(fr)
     box0.grid(row=r, column=0, columnspan=4, sticky="w", padx=12, pady=(0, 10))
-    ttk.Entry(box0, textvariable=session, width=10).pack(side="left")
-    ttk.Label(box0, text="  예) P1, P2  (이름은 쓰지 마세요).  기록이 logs\\<코드> 폴더에 모이고,\n  환자 장갑은 이 코드로 만든 지도만 씁니다. 비우면 예전처럼 logs 에 저장.", justify="left").pack(side="left")
+    ttk.Entry(box0, textvariable=session, width=12).pack(side="left")
+    ttk.Label(box0, text="  기록이 logs\\<이름> 폴더에  이름_실험_trial_번호_시간.csv  로 자동 저장되고,\n  환자 장갑은 이 이름으로 만든 지도만 씁니다.  (logs 의 이름 폴더는 깃허브에 올라가지 않음)", justify="left").pack(side="left")
     r += 1
     ttk.Label(fr, text="1. 장갑 (모터)", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w")
     for g in ("G1", "G2"):
