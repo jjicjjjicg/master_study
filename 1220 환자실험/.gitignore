@@ -1,0 +1,9 @@
+# kept on this PC only: calibration maps, recordings, simulation output, local settings
+maps_check/
+maps_exp/
+logs_check/
+logs_exp/
+sim_out/
+settings_*.json
+params.json
+ui_test*/
