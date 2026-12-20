@@ -1,0 +1,177 @@
+{
+ "log": {
+  "tab": "캘리브레이션",
+  "trial": 1,
+  "inner_name": "cal_G2_T_G2_I_G2_M",
+  "started": "2026-12-20 14:27:32"
+ },
+ "slow_version": false,
+ "sim": false,
+ "config": {
+  "gloves": [
+   [
+    "G2",
+    "H1"
+   ]
+  ],
+  "patient": "G1",
+  "fingers": [
+   "T",
+   "I",
+   "M"
+  ],
+  "vision": "new",
+  "vrec": "screen"
+ },
+ "active": null,
+ "motors": {
+  "G2_T_FLEX": {
+   "id": 9,
+   "ao": "Dev4/ao0",
+   "ci": "Dev4/ctr0",
+   "sign": -1,
+   "enc_sign": -1
+  },
+  "G2_T_EXT": {
+   "id": 11,
+   "ao": "Dev6/ao0",
+   "ci": "Dev6/ctr1",
+   "sign": 1,
+   "enc_sign": 1
+  },
+  "G2_I_FLEX": {
+   "id": 5,
+   "ao": "Dev1/ao0",
+   "ci": "Dev3/ctr0",
+   "sign": 1,
+   "enc_sign": 1
+  },
+  "G2_I_EXT": {
+   "id": 13,
+   "ao": "Dev5/ao0",
+   "ci": "Dev6/ctr0",
+   "sign": 1,
+   "enc_sign": 1
+  },
+  "G2_M_FLEX": {
+   "id": 6,
+   "ao": "Dev1/ao1",
+   "ci": "Dev3/ctr1",
+   "sign": 1,
+   "enc_sign": 1
+  },
+  "G2_M_EXT": {
+   "id": 12,
+   "ao": "Dev5/ao1",
+   "ci": "Dev5/ctr0",
+   "sign": -1,
+   "enc_sign": -1
+  }
+ },
+ "constants": {
+  "V_DRAG": 12.0,
+  "V_DRAG_OFF": 8.0,
+  "D_OUT": 5.0,
+  "D_IN": 3.0,
+  "T_PROG": 0.8,
+  "DRAG_S": 0.03,
+  "DIR_HOLD": 0.15,
+  "QUIET_S": 0.2,
+  "T_WIND_MAX": 5.0,
+  "F_WARN": 2.0,
+  "CAL_T_MAX": 8.0,
+  "BR_DQ": 0.08,
+  "SENSE_F": 0.3,
+  "SENSE_OFF": 0.5,
+  "KST_USE": 1.0,
+  "KST_TAU": 0.15,
+  "KST_MAX": 150.0,
+  "FCC_SLEW": 2.0,
+  "ZERO_WAIT": 30.0,
+  "CAL_VIS_WAIT": 15.0,
+  "SLEW_UP": 12.0,
+  "SLEW_DOWN": 40.0,
+  "follow": {
+   "deadband": 6.0,
+   "stall_s": 0.2,
+   "stall_v": 40.0,
+   "lower_back": 10.0,
+   "lower_forget": 150.0,
+   "lower_max": 900.0,
+   "drag_v": 60.0,
+   "v_wind": 2500.0,
+   "v_pay": 2500.0,
+   "fric": [
+    0.25,
+    0.06
+   ]
+  },
+  "link_deadband": 0.02,
+  "link_force_max": 8.0,
+  "link_slew": 40.0
+ },
+ "loadcell": null,
+ "log_error": "",
+ "map_data": {},
+ "program": "제어 점검용",
+ "user": "kjh",
+ "rewire": [],
+ "run": {
+  "kp": 0.013,
+  "ki": 0.1,
+  "kd": 0.000267,
+  "f_cap": 3.5,
+  "f_taut": 1.5,
+  "t_hold": 0.4,
+  "u_pay": 1.2,
+  "margin": 30.0,
+  "enc_tau": 1.5,
+  "v_th": 12.0,
+  "qd_th": 0.1
+ },
+ "cal": {
+  "t_flex": 5.5,
+  "t_ext": 5.5,
+  "rate": 0.5,
+  "t_pre": 2.0,
+  "hold": 3.0,
+  "release": 1.5,
+  "rest": 3.0,
+  "t_ref": 1.5,
+  "t_hold": 0.4,
+  "t_wind": 1.5
+ },
+ "link": {
+  "K1": 5.0,
+  "B1": 0.3,
+  "K2": 5.0,
+  "B2": 0.3,
+  "f_max": 5.0,
+  "dz_on": 0,
+  "dz_gain": 0.7,
+  "q_p": 0.0,
+  "v_rate": 0.5
+ },
+ "motion_exp": null,
+ "force_exp": null,
+ "maps": {},
+ "deadzone": {
+  "G2_T": [
+   3.3,
+   2.3
+  ],
+  "G2_I": [
+   2.2,
+   1.5
+  ],
+  "G2_M": [
+   3.0,
+   1.6
+  ]
+ },
+ "ref": {
+  "G2_T": null,
+  "G2_I": null,
+  "G2_M": null
+ }
+}

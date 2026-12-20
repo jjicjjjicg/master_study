@@ -1,0 +1,22 @@
+{
+ "kind": "로드셀만 기록",
+ "condition": "장갑",
+ "user": "kjh",
+ "started": "2026-12-21 00:24:02",
+ "started_unix": 1797780242.0441911,
+ "port": "COM4",
+ "N_per_mV": 0.19078,
+ "zero_mV": 0.0,
+ "program_mode_at_start": "idle",
+ "channels": 1,
+ "force_channel": 1,
+ "zeros_mV": [
+  0.0
+ ],
+ "ended": "2026-12-21 00:24:03",
+ "samples": 86,
+ "seconds": 1.427,
+ "mean_N": 2.151503703023256,
+ "min_N": 2.01711694,
+ "max_N": 2.2569274
+}
