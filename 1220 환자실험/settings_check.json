@@ -1,0 +1,17 @@
+{
+ "mode": "real",
+ "gloves": {
+  "G2": "H1"
+ },
+ "patient": "G1",
+ "fingers": [
+  "T",
+  "I",
+  "M"
+ ],
+ "vision": "new",
+ "rewire": [],
+ "vrec": "screen",
+ "user": "kjh",
+ "lc_port": "COM4"
+}

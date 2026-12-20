@@ -1,9 +1,4 @@
-# kept on this PC only: calibration maps, recordings, simulation output, local settings
-maps_check/
-maps_exp/
-logs_check/
-logs_exp/
+# kept on this PC only: simulation output, UI test output.
+# Camera videos of participants' hands (logs_*/<code>/vision/*/screen.mp4) also stay local: *.mp4 is ignored at the repository root.
 sim_out/
-settings_*.json
-params.json
 ui_test*/
