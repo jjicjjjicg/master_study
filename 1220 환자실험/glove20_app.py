@@ -21,6 +21,7 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 import time
 
@@ -1170,8 +1171,11 @@ class TabForce(ExpTab):
         ttk.Button(r1, text="영점", width=6, command=self.tare).pack(side="left", padx=2)
         self.lcs = tk.Label(lb, text="", font=(FONT, 9), anchor="w", justify="left")
         self.lcs.pack(fill="x")
+        self.lc6 = tk.Label(lb, text="", font=("Consolas", 9), anchor="w", justify="left", fg=COL["sub"])      # 여러 채널 스케치일 때: 채널마다의 값
+        self.lc6.pack(fill="x")
         ttk.Label(lb, font=(FONT, 8), foreground=COL["sub"], justify="left", wraplength=440,
                   text=f"연결하는 순간 아두이노가 다시 시작하며 영점을 잡습니다 → 약 5 초 동안 로드셀에 아무것도 올리지 마세요.  N/mV = {(kdate or '')[:10] or '12/08'} 에 추로 잰 값.").pack(anchor="w")
+        self.build_solo(lb)
         self.one = OneFinger(self, left)
         self.one.box.pack(anchor="w", fill="x", pady=4)
         fr = ttk.LabelFrame(left, text="무엇을 올릴까", padding=4)
@@ -1204,6 +1208,102 @@ class TabForce(ExpTab):
     def shown(self):
         self.one.refresh()
 
+    # ── 로드셀만 기록 (모터 제어와 상관없이 로드셀 값만 파일로: 맨손 · 장갑만 낀 조건처럼 실험을 돌리지 않는 측정용) ──
+    def build_solo(self, lb):
+        tk, ttk = self.tk, self.ttk
+        r2 = ttk.Frame(lb)
+        r2.pack(fill="x", pady=(4, 0))
+        ttk.Label(r2, text="조건 이름").pack(side="left")
+        self.cond = ttk.Combobox(r2, width=13, values=["맨손", "장갑", "장갑_보상"])
+        self.cond.set("맨손")
+        self.cond.pack(side="left", padx=3)
+        self.solo_btn = tk.Button(r2, text="로드셀만 기록 시작", font=(FONT, 9, "bold"), width=18, command=self.solo)
+        self.solo_btn.pack(side="left", padx=4)
+        self.solo_lbl = tk.Label(lb, text="", font=(FONT, 9), anchor="w", justify="left", wraplength=440)
+        self.solo_lbl.pack(fill="x")
+        ttk.Label(lb, font=(FONT, 8), foreground=COL["sub"], justify="left", wraplength=440,
+                  text="모터 제어와 상관없이 로드셀 값만 파일로 남깁니다 (맨손 · 장갑만 낀 조건용). 다른 탭에서 움직이는 동안에도 계속 기록합니다. "
+                       "파일: 기록 폴더의 로드셀_<조건>_<이름>_trial_<번호>.csv").pack(anchor="w")
+        self.solo_meta, self.solo_last = None, ""
+
+    def solo_path(self, cond):
+        """로드셀_<조건>_<사용자>_trial_<n>.csv  (n = 그 폴더에 있는 같은 이름의 가장 큰 번호 + 1 → 덮어쓰지 않는다)"""
+        core = self.core
+        if core.mode == "idle":                               # 움직이는 중에는 기록 폴더를 바꾸지 않는다
+            core.set_user(self.app.user_name())
+        d = core.log_dir
+        os.makedirs(d, exist_ok=True)
+        stem = f"로드셀_{cond}_{core.session or 'noname'}_trial_"
+        pat = re.compile("^" + re.escape(stem) + r"(\d+)\.csv$")
+        n = 0
+        for fn in os.listdir(d):
+            m = pat.match(fn)
+            if m:
+                n = max(n, int(m.group(1)))
+        return os.path.join(d, f"{stem}{n + 1}.csv")
+
+    def solo(self):
+        core = self.core
+        lc = core.lc
+        if lc is not None and lc.solo_on():
+            self.solo_stop()
+            return
+        if lc is None or lc.fake:
+            core.msg = "로드셀이 연결되지 않았습니다 → 포트를 고르고 '연결' 을 먼저" if lc is None else "가상 로드셀은 '로드셀만 기록' 을 하지 않습니다"
+            return
+        if not lc.alive():
+            core.msg = "로드셀 값이 안 들어옵니다 → 잠시 기다리거나 다시 '연결'"
+            return
+        cond = "".join(ch for ch in self.cond.get().strip() if ch.isalnum() or ch in "_-") or "조건없음"
+        try:
+            path = self.solo_path(cond)
+        except OSError as e:
+            core.msg = f"기록 폴더를 만들 수 없습니다: {e}"
+            return
+        if not lc.start_solo(path):
+            core.msg = f"기록 파일을 열 수 없습니다: {lc.error}"
+            return
+        self.solo_meta = dict(kind="로드셀만 기록", condition=cond, user=core.session or "noname", started=time.strftime("%Y-%m-%d %H:%M:%S"),
+                              started_unix=time.time(), port=lc.port, N_per_mV=lc.k, zero_mV=lc.zero, program_mode_at_start=core.mode,
+                              channels=lc.nch, force_channel=lc.FCH + 1, zeros_mV=list(lc.zeros))
+        self.solo_write_meta(path)
+        core.msg = f"로드셀만 기록 시작 ({cond}) → {os.path.basename(path)}"
+
+    def solo_write_meta(self, path, summary=None):
+        meta = dict(self.solo_meta or {})
+        if summary:
+            meta.update(ended=time.strftime("%Y-%m-%d %H:%M:%S"), samples=summary["n"], seconds=round(summary["seconds"], 3),
+                        mean_N=summary["mean_N"], min_N=summary["min_N"], max_N=summary["max_N"])
+        try:
+            with open(path[:-4] + ".info.json", "w", encoding="utf-8") as fp:
+                json.dump(meta, fp, ensure_ascii=False, indent=1)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def solo_stop(self):
+        lc = self.core.lc
+        s = lc.stop_solo() if lc is not None else None
+        if not s:
+            return
+        self.solo_write_meta(s["path"], s)
+        self.solo_last = (f"마지막 기록: {os.path.basename(s['path'])}   {s['seconds']:.1f} 초 · {s['n']} 개"
+                          + (f"   힘 {s['min_N']:+.2f} ~ {s['max_N']:+.2f} N (평균 {s['mean_N']:+.2f})" if s["n"] else "   ※ 값이 하나도 안 들어왔습니다"))
+        self.core.msg = "로드셀만 기록 끝 → " + os.path.basename(s["path"])
+
+    def solo_tick(self):
+        lc = self.core.lc
+        on = lc is not None and lc.solo_on()
+        if on:
+            s = lc.solo_info() or {}
+            txt, col = f"● 기록 중  {s.get('seconds', 0.0):.1f} 초 · {s.get('n', 0)} 개  →  {os.path.basename(s.get('path', ''))}", COL["bad"]
+        else:
+            txt, col = self.solo_last, COL["sub"]
+        if self.solo_lbl.cget("text") != txt:
+            self.solo_lbl.config(text=txt, fg=col)
+        bt = "기록 정지" if on else "로드셀만 기록 시작"
+        if self.solo_btn.cget("text") != bt:
+            self.solo_btn.config(text=bt, bg=COL["bad"] if on else "SystemButtonFace", fg="white" if on else "black")
+
     # ── 로드셀 ──
     def connect(self):
         core = self.core
@@ -1232,6 +1332,7 @@ class TabForce(ExpTab):
         core.msg = "로드셀 연결 중 — 아두이노가 영점을 잡는 약 5 초 동안 로드셀에 아무것도 올리지 마세요"
 
     def disconnect(self):
+        self.solo_stop()                                      # '로드셀만 기록' 중이면 요약을 남기고 닫는다
         lc, self.core.lc = self.core.lc, None
         if lc:
             lc.stop()
@@ -1265,6 +1366,7 @@ class TabForce(ExpTab):
         cv, core = self.cv, self.core
         self.one.tick()
         self.show_report()
+        self.solo_tick()
         lc = core.lc
         tipN, mv = core.tip()
         if lc is None:
@@ -1272,13 +1374,19 @@ class TabForce(ExpTab):
         elif lc.fake:
             st, col = "가상 로드셀 (연습용 가짜 값 — 실제 힘이 아님)", COL["warn"]
         elif lc.alive():
-            st, col = f"연결됨  {lc.port}  {lc.rate:.0f} 개/초      지금 {mv:.2f} mV", COL["ok"]
+            st, col = f"연결됨  {lc.port}  {lc.rate:.0f} 개/초      지금 {mv:.2f} mV" + (f"   ({lc.nch} 채널, 힘 = 1 번)" if lc.nch > 1 else ""), COL["ok"]
         elif time.time() - self.t_conn < 8.0:
             st, col = "값을 기다리는 중 (아두이노가 영점 잡는 중)", COL["warn"]
         else:
             st, col = "값이 안 들어옵니다 " + (f"({lc.error})" if lc.error else "→ 포트 번호 · 아두이노를 확인하고 다시 '연결'"), COL["bad"]
         if self.lcs.cget("text") != st:
             self.lcs.config(text=st, fg=col)
+        cv6, z6 = lc.channels() if lc is not None else ([], [])
+        t6 = ""
+        if cv6:
+            t6 = ("전압 [mV]     " + " ".join(f"{v:7.1f}" for v in cv6) + "\n영점 대비 [mV] " + " ".join(f"{v - z:+7.1f}" for v, z in zip(cv6, z6)))
+        if self.lc6.cget("text") != t6:
+            self.lc6.config(text=t6)
         P, L, mode = core.FXP, core.L, self.mode.get()
         try:
             peak = (P["K"] if mode == "dq" else P["K_max"]) * max(0.0, P["dq_deg"] / Q_DEG - 0.02)
