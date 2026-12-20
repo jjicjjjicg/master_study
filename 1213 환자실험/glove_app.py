@@ -252,6 +252,9 @@ class Tab:
         return sc
 
     def ok_to_start(self):
+        if getattr(self.app, "note_win", None) is not None:      # 블록 기록 창이 떠 있는 동안에는 새로 시작하지 않는다 (그 창에서는 Space 가 글자로 들어감)
+            self.core.msg = "블록 기록 창을 먼저 저장하거나 닫으세요"
+            return False
         if self.core.rig.estop:
             self.core.msg = "정지 상태입니다 → '정지 해제' 를 먼저"
             return False
@@ -951,20 +954,32 @@ class TabExperiment(TabBilateral):
         self.dz_on = tk.BooleanVar(value=bool(core.LP["dz_on"]))
         ttk.Checkbutton(fr, text="데드존 보상", variable=self.dz_on).pack(anchor="w")
         self.sc["dz_gain"] = self.slider(fr, "   보상 비율 (0~1)", "dz_gain", 0.0, 1.0, 0.05, "{:.2f}")
+        # (12/16 밤) 과제 버튼 하나 = 그 과제 1회 = 기록 하나.  누르면 0점을 잡고 연결 → 과제 수행 → '과제 끝' → 기록 창
+        fr = ttk.LabelFrame(left, text="과제 1회 기록  (버튼을 누르면 시작, 끝나면 '과제 끝')", padding=4)
+        fr.pack(anchor="w", fill="x", pady=(6, 0))
+        row = ttk.Frame(fr)
+        row.pack(anchor="w", pady=2)
+        for task, label in C.EXP_TASKS:
+            tk.Button(row, text=f"▶ {label}", font=(FONT, 11, "bold"), bg="#1565c0", fg="white", width=15,
+                      command=lambda task=task, label=label: self.do_start(task, label)).pack(side="left", padx=2)
+        tk.Button(fr, text="■ 과제 끝  (기록 마치고 체크 창 열기)", font=(FONT, 11, "bold"), bg="#ef6c00", fg="white", width=32,
+                  command=lambda: core.stop("과제 끝")).pack(anchor="w", padx=2, pady=(2, 2))
         row = ttk.Frame(left)
         row.pack(anchor="w", pady=6)
-        tk.Button(row, text="0점 잡고 시작", font=(FONT, 11, "bold"), bg="#1565c0", fg="white", width=14, command=self.do_start).pack(side="left", padx=2)
+        ttk.Button(row, text="안내에 맞춰 반복 (예전 블록 방식)", command=self.do_start).pack(side="left", padx=2)
         ttk.Button(row, text="정지", command=lambda: core.stop("정지")).pack(side="left", padx=4)
         ttk.Label(left, justify="left", font=(FONT, 9), foreground=COL["sub"], text=(
             "환자에게 가는 힘 = K × (치료사 굽힘 − 환자 굽힘) + B × (속도 차이)\n"
             "→ 환자가 치료사만큼 움직이면 힘 0, 뒤처진 만큼만 당겨 줍니다.\n"
             "단방향은 이 힘을 환자에게만, 양방향은 같은 크기를 치료사에게도 돌려줍니다.\n"
-            "시작하면 0점을 잡고 2 초에 걸쳐 연결된 뒤, 3 초 뒤부터 동작 안내가 나옵니다.\n"
-            "반복이 끝나면 '정지'. 블록 번호는 시작할 때마다 하나씩 올라갑니다.")).pack(anchor="w", pady=4)
+            "과제 버튼: 0점을 잡고 2 초에 걸쳐 연결되면 '연결됨' 이 뜹니다 → 과제 수행 → '과제 끝'.\n"
+            "기록은 이름_exp_조건_과제_trial_번호 로 남고, 번호는 과제마다 따로 올라갑니다.\n"
+            "끝나면(힘이 빠진 뒤) 기록 창이 뜹니다: 과제 성공 여부 · 통증/피로 호소 · 설문 점수.")).pack(anchor="w", pady=4)
         self.cv = tk.Canvas(self.frame, background="white", width=640, height=640, highlightthickness=0)
         self.cv.pack(side="left", fill="both", expand=True, padx=6)
 
-    def do_start(self):
+    def do_start(self, task=None, label=""):
+        """task 를 주면 그 과제 1회 (안내 없음, '과제 끝' 을 누를 때까지 기록). 안 주면 예전처럼 안내에 맞춰 반복하는 블록."""
         core = self.core
         if len(self.cfg.gloves) < 2:
             core.msg = "환자 실험은 두 장갑(치료사·환자)으로 켜야 합니다"
@@ -991,6 +1006,10 @@ class TabExperiment(TabBilateral):
             for k in keys:
                 mover = core.units[k].role == "치료사"
                 core.set_human(k, (lambda t: 0.0 if t < 6 else 0.4 - 0.3 * math.cos(2 * math.pi * 0.2 * (t - 6))) if mover else (lambda t: None))
+        if task:                                              # 과제 1회: 파일 이름 = 이름_exp_<조건>_<과제>_trial_<번호>_시각 (번호는 조건·과제마다 따로)
+            tag = f"{cond}_{task}" if pid == core.session else f"{pid}_{cond}_{task}"
+            core.start_free(keys, link="pair", exp=dict(tag=tag, cue=cue, reps=1, free=True, task=task, label=label))
+            return
         tag = f"{cond}_b{block:02d}" if pid == core.session else f"{pid}_{cond}_b{block:02d}"     # 파일 이름 앞에 참가자 이름이 이미 붙는다 (12/16)
         if core.start_free(keys, link="pair", exp=dict(tag=tag, cue=cue, reps=reps)):
             self.block.set(block + 1)
@@ -1006,13 +1025,145 @@ class TabExperiment(TabBilateral):
             return
         code, name, left, k, n = cue
         W = max(560, int(cv.winfo_width()) - 16)
-        col = {1: "#c62828", 2: "#ef6c00", 3: "#1565c0", 9: "#2e7d32"}.get(code, "#616161")
+        col = {1: "#c62828", 2: "#ef6c00", 3: "#1565c0", 5: "#2e7d32", 9: "#2e7d32"}.get(code, "#616161")
         cv.create_rectangle(W - 330, 0, W + 8, 26, fill=col, outline="")
         cv.create_text(W - 322, 13, anchor="w", fill="white", font=(FONT, 12, "bold"),
-                       text=f"{'양방향' if two else '단방향'}  {tag}   {name}" + (f" {left:0.0f}" if code != 9 else "") + (f"   {k}/{n}" if k else ""))
+                       text=f"{'양방향' if two else '단방향'}  {tag}   {name}" + (f" {left:0.0f}" if code != 9 else "") + (f"   {k}/{n}" if k and code != 5 else (" 초" if code == 5 else "")))
 
 
 TABS = [TabCheck, TabCalib, TabVerify, TabBilateral, TabExperiment]          # ← 탭을 더하려면 클래스를 만들어 여기에 넣는다 (예: 환자 실험 탭)
+
+
+# ═══════════════════════════════════════════════════════ 블록이 끝날 때마다 뜨는 기록 창 (12/16)
+class TrialNote:
+    """환자 실험 블록 하나가 끝나면(정지 후) 뜨는 창. 진행자가 그 자리에서 적는다:
+      1) 반복마다 과제 성공 여부  (누를 때마다  – 표시 안 함 → ○ 성공 → ✕ 실패)
+      2) 환자의 통증 · 피로 호소, 중단·재시작이 있었는지
+      3) 설문 점수 0~10 (치료사 3문항, 환자 3문항. 빈칸 = 묻지 않음)
+      4) 메모
+    '저장' → <기록>.notes.json 과 <참가자>_trial_notes.csv (core.save_trial_note).  '건너뛰기' → 아무것도 남기지 않음.
+    이 창이 떠 있는 동안에는 본 창을 누를 수 없다 (모터는 이미 힘이 빠진 대기 상태일 때만 뜬다)."""
+    MARK = {None: ("–", "#eeeeee"), 1: ("○", "#c8e6c9"), 0: ("✕", "#ffcdd2")}
+
+    def __init__(self, root, core, pending, on_close=None, estop=None, hidden=False):
+        import tkinter as tk
+        from tkinter import ttk
+        self.core, self.pending, self.on_close, self.saved = core, pending, on_close, False
+        win = self.win = tk.Toplevel(root)
+        if hidden:
+            win.withdraw()
+        win.title("블록 기록 — " + os.path.basename(pending["path"])[:-4])
+        win.resizable(False, False)
+        fr = ttk.Frame(win, padding=14)
+        fr.pack()
+        n = int(pending["reps"])
+        head = (f"{pending.get('label') or pending.get('task')}  1회   —   연결된 뒤 {pending.get('duration_s', 0.0):.0f}초" if pending.get("free")
+                else f"{pending['tag']}   —   반복 {n}회 중 {pending['reps_done']}회 끝남")
+        ttk.Label(fr, text=f"{'양방향' if pending['condition'] == 'bi' else '단방향'}   {head}", font=(FONT, 13, "bold")).pack(anchor="w")
+        ttk.Label(fr, text=f"K {pending['K']:g} N · B {pending['B']:g} N·s · 힘 상한 {pending['f_max']:g} N      {os.path.basename(pending['path'])}",
+                  foreground=COL["sub"], font=(FONT, 9)).pack(anchor="w", pady=(0, 8))
+        ttk.Label(fr, text="1. 과제 성공 여부  (번호를 누를 때마다  – 표시 안 함 → ○ 성공 → ✕ 실패)", font=(FONT, 11, "bold")).pack(anchor="w")
+        self.suc, self.suc_btn = [None] * n, []
+        box = ttk.Frame(fr)
+        box.pack(anchor="w", padx=12, pady=2)
+        for i in range(n):
+            b = tk.Button(box, width=4, font=(FONT, 10), relief="groove", command=lambda i=i: self.cycle(i))
+            b.grid(row=i // 10, column=i % 10, padx=1, pady=1)
+            self.suc_btn.append(b)
+        row = ttk.Frame(fr)
+        row.pack(anchor="w", padx=12, pady=(2, 8))
+        for text, v in (("모두 ○", 1), ("모두 ✕", 0), ("모두 지우기", None)):
+            ttk.Button(row, text=text, command=lambda v=v: self.set_all(v)).pack(side="left", padx=2)
+        ttk.Label(fr, text="2. 환자 호소 · 진행", font=(FONT, 11, "bold")).pack(anchor="w")
+        row = ttk.Frame(fr)
+        row.pack(anchor="w", padx=12, pady=(2, 8))
+        self.flag = {k: tk.BooleanVar(value=False) for k in ("pain", "fatigue", "interrupted")}
+        for k, text in (("pain", "통증을 호소함"), ("fatigue", "피로를 호소함"), ("interrupted", "중간에 멈추거나 다시 시작함")):
+            ttk.Checkbutton(row, text=text, variable=self.flag[k]).pack(side="left", padx=(0, 14))
+        ttk.Label(fr, text="3. 설문 점수  0 ~ 10  (빈칸 = 묻지 않음)", font=(FONT, 11, "bold")).pack(anchor="w")
+        box = ttk.Frame(fr)
+        box.pack(anchor="w", padx=12, pady=(2, 8))
+        self.score = {}
+        for i, (k, text) in enumerate(C.NOTE_SURVEY):
+            v = tk.StringVar()
+            ttk.Label(box, text=text).grid(row=i % 3, column=2 * (i // 3), sticky="w", padx=(0 if i < 3 else 24, 6), pady=1)
+            ttk.Combobox(box, textvariable=v, values=[""] + [str(x) for x in range(11)], width=4).grid(row=i % 3, column=2 * (i // 3) + 1, pady=1)
+            self.score[k] = v
+        ttk.Label(fr, text="4. 메모  (비전이 끊긴 구간, 특이 사항 등)", font=(FONT, 11, "bold")).pack(anchor="w")
+        self.memo = tk.StringVar()
+        ttk.Entry(fr, textvariable=self.memo, width=86).pack(anchor="w", padx=12, pady=(2, 6))
+        self.err = tk.StringVar()
+        ttk.Label(fr, textvariable=self.err, foreground=COL["bad"]).pack(anchor="w")
+        row = ttk.Frame(fr)
+        row.pack(anchor="e", pady=(6, 0))
+        ttk.Button(row, text="저장", command=self.save).pack(side="left", padx=4)
+        ttk.Button(row, text="건너뛰기 (기록 안 함)", command=self.close).pack(side="left")
+        win.protocol("WM_DELETE_WINDOW", self.close)
+        if estop:
+            win.bind("<Escape>", estop)
+        self.set_all(None)
+        if not hidden:
+            win.transient(root)
+            self.grab()
+
+    def grab(self, n=0):
+        """본 창을 못 누르게 잡는다. 창이 아직 화면에 안 그려졌으면 잡히지 않으므로 잠깐 뒤에 다시 해 본다 (1초까지)."""
+        try:
+            self.win.grab_set()
+            self.win.focus_set()
+        except Exception:
+            if n < 20:
+                self.win.after(50, lambda: self.grab(n + 1))
+
+    def cycle(self, i):
+        self.suc[i] = {None: 1, 1: 0, 0: None}[self.suc[i]]
+        self.paint(i)
+
+    def set_all(self, v):
+        self.suc = [v] * len(self.suc)
+        for i in range(len(self.suc)):
+            self.paint(i)
+
+    def paint(self, i):
+        mark, col = self.MARK[self.suc[i]]
+        self.suc_btn[i].config(text=f"{i + 1} {mark}", bg=col, activebackground=col)
+
+    def collect(self):
+        """창에 적힌 것 → (기록 dict, 오류 글).  설문 칸은 빈칸이거나 0~10 의 숫자여야 한다."""
+        note = dict(success=list(self.suc), memo=self.memo.get(), **{k: bool(v.get()) for k, v in self.flag.items()})
+        for k, text in C.NOTE_SURVEY:
+            raw = self.score[k].get().strip()
+            if not raw:
+                note[k] = None
+                continue
+            try:
+                x = float(raw)
+            except ValueError:
+                return None, f"'{text}' 칸에는 0~10 의 숫자를 넣거나 비워 두세요"
+            if not 0 <= x <= 10:
+                return None, f"'{text}' 칸은 0~10 사이여야 합니다"
+            note[k] = int(x) if x == int(x) else x
+        return note, ""
+
+    def save(self):
+        note, err = self.collect()
+        if not err:
+            err = self.core.save_trial_note(self.pending, note)
+        if err:
+            self.err.set(err)
+            return
+        self.saved = True
+        self.core.msg = "블록 기록 저장됨: " + os.path.basename(self.pending["path"])[:-4] + ".notes.json"
+        self.close()
+
+    def close(self):
+        try:
+            self.win.grab_release()
+        except Exception:
+            pass
+        self.win.destroy()
+        if self.on_close:
+            self.on_close(self)
 
 
 # ═══════════════════════════════════════════════════════ 창
@@ -1059,6 +1210,7 @@ class App:
         self.nb.bind("<<NotebookTabChanged>>", self.on_tab)
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.closed = False
+        self.note_win = None                                  # 떠 있는 블록 기록 창 (TrialNote)
 
     def estop(self, _=None):
         self.core.rig.stop("사용자")
@@ -1102,10 +1254,18 @@ class App:
         try:
             self.tabs[self.cur].tick()
             self.vpanel.tick()
+            # (12/16) 환자 실험 블록이 끝났고 힘이 다 빠졌으면 기록 창을 띄운다. 비상정지 중에는 띄우지 않고 '정지 해제' 뒤에 띄운다.
+            if core.note_pending and self.note_win is None and core.mode == "idle" and not rig.estop:
+                with rig.lock:
+                    pending, core.note_pending = core.note_pending, None
+                self.note_win = TrialNote(self.root, core, pending, on_close=self.note_closed, estop=self.estop)
         except Exception:                                     # 그리기 오류로 창이 멈추지 않게 (제어는 다른 스레드)
             import traceback
             traceback.print_exc()
         self.root.after(80, self.tick)
+
+    def note_closed(self, _=None):
+        self.note_win = None
 
     def on_close(self):
         self.closed = True
@@ -1173,6 +1333,7 @@ def ask_config(saved):
     vision = tk.StringVar(value=saved.get("vision", "new"))
     session = tk.StringVar(value=saved.get("session", ""))
     rew = {g: tk.BooleanVar(value=g in saved.get("rewire", [])) for g in ("G1", "G2")}
+    vrec = tk.StringVar(value=saved.get("vrec", C.VREC_DEFAULT) if saved.get("vrec", C.VREC_DEFAULT) in C.VREC_MODES else C.VREC_DEFAULT)
     err = tk.StringVar()
     r = 0
     ttk.Label(fr, text="0. 참가자 이름 (또는 코드)", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w")
@@ -1216,6 +1377,12 @@ def ask_config(saved):
         r += 1
         ttk.Radiobutton(fr, text=text, value=val, variable=mode).grid(row=r, column=0, columnspan=4, sticky="w", padx=12)
     r += 1
+    ttk.Label(fr, text="5. 비전 자동 녹화 (기록을 시작할 때마다 같이)", font=(FONT, 11, "bold")).grid(row=r, column=0, columnspan=4, sticky="w", pady=(12, 0))
+    for val, text in (("screen", "숫자(마커 3D 좌표·관절 각도) + 비전 화면 영상"), ("data", "숫자만"),
+                      ("full", "카메라 원본(영상·depth)까지 — 모터 제어가 느려짐 (12/13: 초당 100 → 80회), 1분에 약 1 GB"), ("off", "녹화 안 함")):
+        r += 1
+        ttk.Radiobutton(fr, text=text, value=val, variable=vrec).grid(row=r, column=0, columnspan=4, sticky="w", padx=12)
+    r += 1
     ttk.Label(fr, textvariable=err, foreground=COL["bad"]).grid(row=r, column=0, columnspan=4, sticky="w")
 
     def ok():
@@ -1231,7 +1398,7 @@ def ask_config(saved):
         if rw and fs != ["M"]:
             err.set(f"장갑 {', '.join(rw)} 는 모터를 옮겨 달았으므로 손가락은 중지만 고르세요")
             return
-        out.update(mode=mode.get(), gloves=gl, patient=patient.get(), fingers=fs, vision=vision.get(), rewire=rw,
+        out.update(mode=mode.get(), gloves=gl, patient=patient.get(), fingers=fs, vision=vision.get(), rewire=rw, vrec=vrec.get(),
                    session="".join(ch for ch in session.get().strip() if ch.isalnum() or ch in "_-"))
         root.destroy()
     r += 1
@@ -1299,12 +1466,13 @@ def main():
     ap.add_argument("--no-log", action="store_true")
     ap.add_argument("--session", default="", help="참가자 코드 (기록 폴더 이름). 예) P2")
     ap.add_argument("--rewire", nargs="*", default=[], metavar="장갑", help="중지 텐던을 엄지 FLEX · 검지 EXT 모터에 옮겨 단 장갑. 예) --rewire G2  (손가락은 M 만)")
+    ap.add_argument("--vrec", default=C.VREC_DEFAULT, choices=list(C.VREC_MODES), help="비전 자동 녹화: off 안 함 | data 숫자만 | screen 숫자 + 화면 영상 (기본) | full 카메라 원본까지")
     ap.add_argument("--selftest", action="store_true", help="(--sim) 화면 없이 한 바퀴 돌리고 숫자만 출력")
     ap.add_argument("--ui-test", default="", metavar="폴더", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a.gloves:
         cfg = argparse.Namespace(sim=a.sim, no_motor=a.no_motor and not a.sim, gloves=[tuple(x.split(":")) for x in a.gloves], patient=a.patient, fingers=a.fingers,
-                                 vision=a.vision, no_log=a.no_log or a.no_motor, session=a.session, rewire=a.rewire)
+                                 vision=a.vision, no_log=a.no_log or a.no_motor, session=a.session, rewire=a.rewire, vrec=a.vrec)
     else:
         saved = {}
         try:
@@ -1322,7 +1490,7 @@ def main():
         with open(SETTINGS, "w", encoding="utf-8") as fp:
             json.dump(got, fp, indent=1, ensure_ascii=False)
         cfg = argparse.Namespace(sim=got["mode"] == "sim", no_motor=got["mode"] == "vision", gloves=sorted(got["gloves"].items()), patient=got["patient"],
-                                 fingers=got["fingers"], vision=got["vision"], no_log=a.no_log or got["mode"] == "vision", session=got.get("session", ""), rewire=got.get("rewire", []))
+                                 fingers=got["fingers"], vision=got["vision"], no_log=a.no_log or got["mode"] == "vision", session=got.get("session", ""), rewire=got.get("rewire", []), vrec=got.get("vrec", C.VREC_DEFAULT))
     try:
         core = C.Core(cfg)
     except Exception as e:                                    # 모터 장치(DAQ)나 비전 수신 포트를 못 연 경우

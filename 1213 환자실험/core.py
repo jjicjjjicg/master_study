@@ -63,7 +63,19 @@ F_ENG, QD_LEAD = 0.4, 0.15         # 데드존 보상: |F| 가 0.4 N 이면 76 %
 
 DISK_WARN_MB = 2000.0              # MB   기록 폴더가 있는 디스크의 남은 공간이 이보다 적으면 화면에 경고 (12/16)
 VISION_REC = True                  #      기록을 시작할 때마다 비전 프로그램도 같은 이름으로 녹화 (각도·마커 좌표. 12/16)
-JOG_TMAX = 10.0                    # N    ① 동작 확인에서 당기는 힘의 한계 (12/14 낮: 6 → 10. 굽은 손은 4~5.5 N 으로 덜 펴져서)
+# 비전 자동 녹화에 무엇을 넣을까 (시작 설정 창 '5. 비전 자동 녹화', --vrec).  숫자 = bend.csv(마커 3D·관절 각도) + raw_obs.jsonl(카메라별 마커 픽셀)
+#   12/13 20:03 녹화를 보면 카메라 원본(3대의 컬러 영상 + depth)이 녹화 계산량의 97 % 이고, 그동안 모터 제어가 초당 100회 → 80회로 느려졌다.
+#   화면 영상은 3 % 뿐이라 기본으로 남긴다. 카메라 원본이 필요하면 "full" (디스크도 1분에 약 1 GB).
+VREC_MODES = {"off": "녹화 안 함", "data": "숫자만", "screen": "숫자 + 비전 화면 영상", "full": "숫자 + 화면 영상 + 카메라 원본"}
+VREC_DEFAULT = "screen"
+# 환자 실험 블록이 끝날 때마다 받는 기록 (탭 ⑤. <기록>.notes.json 과 <참가자>_trial_notes.csv 에 남는다)
+NOTE_SURVEY = (("th_felt", "치료사: 환자의 움직임이 느껴졌다"), ("th_timing", "치료사: 언제 도와야 할지 알 수 있었다"), ("th_effort", "치료사: 힘든 정도"),
+               ("pt_comfort", "환자: 편안함"), ("pt_pain", "환자: 통증"), ("pt_self", "환자: 스스로 움직였다고 느낀 정도"))
+# 환자 실험의 과제 (탭 ⑤ 의 버튼. 버튼을 누르면 그 과제 1회가 기록 하나로 남고, '과제 끝' 을 누르면 기록이 끝난다). 과제를 더하려면 여기에 한 줄.
+EXP_TASKS = (("grasp", "손 쥐었다 펴기"), ("move", "물건 옮기기"))
+NOTE_COLS = (["saved_at", "file", "participant", "tag", "task", "condition", "K", "B", "f_max", "duration_s", "reps", "reps_done", "success", "n_success", "n_fail", "n_unmarked",
+              "pain_complaint", "fatigue_complaint", "interrupted"] + [k for k, _ in NOTE_SURVEY] + ["memo"])
+JOG_TMAX = 15.0                    # N    ① 동작 확인에서 당기는 힘의 한계 (12/14 낮: 6 → 10, 12/16: 10 → 15. 굽은 손은 4~5.5 N 으로 덜 펴져서). 모터가 낼 수 있는 최대는 16.9 N
 # (12/14 낮) 모터를 옮겨 단 장갑: 중지의 굽힘 텐던은 엄지 FLEX 모터에, 폄 텐던은 검지 EXT 모터에 달려 있다.
 #   배선 표(1129 폴더 motor_glove_cal.MOTOR_SPECS)는 고치지 않고, 프로그램을 켤 때 그 장갑의 '중지' 자리에 두 모터의 배선을 끼워 넣는다.
 #   이때 그 두 모터를 같이 쓰게 되는 엄지·검지는 고를 수 없다 (손가락은 중지만).
@@ -648,6 +660,8 @@ class Core:
         self.LP = dict(LINK_DEFAULT)
         self.active, self.learn, self.learn_rows = [], False, {}
         self.link, self.pairs, self.level, self.vis_bad = None, [], 0.0, 0.0
+        self.note_pending = None                              # 방금 끝난 환자 실험 블록 (화면이 이것을 보고 기록 창을 띄운다): dict(path, tag, reps, reps_done, ...)
+        self.vrec = getattr(cfg, "vrec", VREC_DEFAULT) if getattr(cfg, "vrec", VREC_DEFAULT) in VREC_MODES else VREC_DEFAULT
         self.exp, self.exp_t = None, 0.0                      # 환자 실험 (탭 ⑤): dict(tag, cue [쥐기, 유지, 펴기, 쉬기 초], reps) / 연결이 다 켜진 뒤 지난 시간
         self.qp, self.qpd = NAN, 0.0
         self.cal, self.cal_queue, self.cal_result = None, [], ""
@@ -762,10 +776,11 @@ class Core:
         새 비전(vision_1213)은 <기록 폴더>/vision/<기록 이름>/ 에 bend.csv(프레임마다 마커 3D·관절 각도), raw_obs.jsonl, screen.mp4 를 남긴다
         (디스크에 여유가 있으면 카메라 원본도). 기존 비전은 1129 폴더의 results/<기록 이름>/ 에 남긴다.
         비전이 꺼져 있으면 아무 일도 일어나지 않는다. 가상 실행에서는 보내지 않는다."""
-        if self.sim or not VISION_REC:
+        if self.sim or not VISION_REC or self.vrec == "off":
             return
         if stem:
-            if send_command("rec_start", name=stem, dir=os.path.join(self.log_dir, "vision")):
+            if send_command("rec_start", name=stem, dir=os.path.join(self.log_dir, "vision"),
+                            screen=int(self.vrec in ("screen", "full")), frames=int(self.vrec == "full")):
                 self.vis_rec = stem
         elif self.vis_rec:
             send_command("rec_stop")
@@ -813,7 +828,53 @@ class Core:
         except OSError:
             pass
 
+    def exp_done(self):
+        """환자 실험에서 끝까지 마친 반복 수 (동작 안내 기준)."""
+        e = self.exp
+        if not e:
+            return 0
+        if e.get("free"):                                     # 과제 1회 기록: 연결이 다 켜진 뒤 조금이라도 진행됐으면 1
+            return int(self.exp_t > 0.0)
+        per = sum(e["cue"])
+        return int(clamp((self.exp_t - EXP_LEAD) // per, 0, int(e["reps"]))) if per > 0 else 0
+
+    def save_trial_note(self, pending, note):
+        """블록이 끝난 뒤 화면에서 받은 기록(과제 성공 여부, 통증·피로 호소, 설문 점수, 메모)을 남긴다.
+        <기록>.notes.json (그 블록 하나) + <기록 폴더>/<참가자>_trial_notes.csv (블록마다 한 줄씩 쌓임).  돌려주는 값: 오류 글 ("" = 저장됨)"""
+        suc = list(note.get("success", []))                  # 반복마다 1 = 성공, 0 = 실패, None = 표시 안 함
+        row = dict(saved_at=time.strftime("%Y-%m-%d %H:%M:%S"), file=os.path.basename(pending["path"]), participant=self.session or "noname",
+                   tag=pending["tag"], task=pending.get("task", ""), condition=pending["condition"], K=pending["K"], B=pending["B"], f_max=pending["f_max"],
+                   duration_s=round(float(pending.get("duration_s", 0.0)), 1), reps=pending["reps"], reps_done=pending["reps_done"],
+                   success=" ".join("-" if v is None else str(int(v)) for v in suc),
+                   n_success=sum(1 for v in suc if v == 1), n_fail=sum(1 for v in suc if v == 0), n_unmarked=sum(1 for v in suc if v is None),
+                   pain_complaint=int(bool(note.get("pain"))), fatigue_complaint=int(bool(note.get("fatigue"))), interrupted=int(bool(note.get("interrupted"))),
+                   memo=str(note.get("memo", "")).replace("\r", " ").replace("\n", " ").strip())
+        for k, _ in NOTE_SURVEY:
+            v = note.get(k)
+            row[k] = "" if v is None else v
+        try:
+            with open(pending["path"][:-4] + ".notes.json", "w", encoding="utf-8") as fp:
+                json.dump(dict(row, success=suc, survey_labels=dict(NOTE_SURVEY), survey_scale="0~10, 빈칸 = 묻지 않음"), fp, indent=1, ensure_ascii=False)
+            table = os.path.join(os.path.dirname(pending["path"]), f"{self.session or 'noname'}_trial_notes.csv")
+            new = not os.path.isfile(table)
+            with open(table, "a", newline="", encoding="utf-8-sig") as fp:
+                w = csv.writer(fp)
+                if new:
+                    w.writerow(NOTE_COLS)
+                w.writerow([row[c] for c in NOTE_COLS])
+        except OSError as e:
+            self.log_error = f"블록 기록 저장 실패: {e}"
+            print("⚠", self.log_error)
+            return self.log_error
+        return ""
+
     def close_log(self):
+        if self.log_fp and self.exp and self.mode in ("zero", "pre", "free"):      # 환자 실험 블록이 끝남 → 화면이 기록 창을 띄우게 알린다
+            L = self.LP
+            self.note_pending = dict(path=self.log_path, tag=self.exp["tag"], condition="bi" if int(L["two_way"]) else "uni", K=L["K"], B=L["B"], f_max=L["f_max"],
+                                     reps=int(self.exp["reps"]), reps_done=self.exp_done(), task=self.exp.get("task", ""), label=self.exp.get("label", ""),
+                                     free=bool(self.exp.get("free")), duration_s=self.exp_t)      # duration_s = 연결이 다 켜진 뒤 '과제 끝' 까지
+            self.exp = None
         if self.log_fp:
             self.save_params()
             try:
@@ -1401,10 +1462,13 @@ class Core:
 
     # ═══════════════════════════════════════════════════ ③ 자유 움직임 / ④ 양방향
     def cue_state(self):
-        """환자 실험의 동작 안내: (번호, 이름, 그 단계의 남은 시간, 몇 번째, 모두 몇 번).  번호: 0 준비·쉬기, 1 쥐기, 2 유지, 3 펴기, 9 끝.  실험이 아니면 None."""
+        """환자 실험의 동작 안내: (번호, 이름, 그 단계의 남은 시간, 몇 번째, 모두 몇 번).  번호: 0 준비·쉬기, 1 쥐기, 2 유지, 3 펴기, 9 끝.  실험이 아니면 None.
+        과제 1회 기록(free)에서는 안내가 없다: 연결이 다 켜지기 전 (0, "준비", 0, 0, 1), 켜진 뒤 (5, 과제 이름, 지난 시간, 1, 1)."""
         e = self.exp
         if not e or self.mode not in ("zero", "pre", "free"):
             return None
+        if e.get("free"):
+            return (5, e.get("label") or "과제", self.exp_t, 1, 1) if self.exp_t > 0.0 else (0, "준비", 0.0, 0, 1)
         lead, cue, reps = EXP_LEAD, e["cue"], int(e["reps"])
         t = self.exp_t - lead
         if self.mode != "free" or t < 0:
@@ -1583,6 +1647,8 @@ class Core:
             cue = self.cue_state()
             if cue and cue[0] == 9 and not self.msg.startswith("블록 끝"):
                 self.msg = "블록 끝 — '정지' 를 누르세요"
+            elif cue and cue[0] == 5 and self.msg.startswith(("양방향 연결 중", "손가락을 편 채", "연결하는 중", "0점")):
+                self.msg = f"연결됨 — {cue[1]} 시작하세요.  끝나면 '과제 끝'"
         row = [self.t, dt, self.link or "", self.level, L["K"], L["B"], L["f_max"], int(L["dz_on"]), L["dz_gain"], self.qp,
                int(L["two_way"]) if self.link == "pair" else "", cue[0] if cue else "", cue[3] if cue else ""]
         for u in self.active:

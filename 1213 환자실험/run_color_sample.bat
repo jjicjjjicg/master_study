@@ -1,5 +1,6 @@
 @echo off
-rem Color sampling for the new PIP marker colors (1 orange = thumb IP, 2 lime = index PIP, 3 violet = middle PIP).
+rem Color sampling (1 orange = middle PIP, 2 lime = thumb MCP, 3 violet = not used now, 4-8 = pink yellow blue red green).
+rem A newly added camera needs all seven colors in use (1 2 4 5 6 7 8).
 rem Samples are kept in this folder (color_select); the old five colors are copied from the 1129 folder on first run.
 rem   run_color_sample.bat           use the cameras
 rem   run_color_sample.bat --check   no camera, only re-evaluate the saved samples
