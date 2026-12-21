@@ -1,0 +1,60 @@
+{
+ "run": {
+  "kp": 0.5,
+  "ki": 0.1,
+  "kd": 0.0005,
+  "f_cap": 5.0,
+  "f_taut": 1.5,
+  "u_pay": 1.0,
+  "margin": 10.0,
+  "vis_fade": 0.4,
+  "v_th": 12.0,
+  "qd_th": 0.1
+ },
+ "cal": {
+  "t_flex": 6.5,
+  "t_ext": 5.5,
+  "rate": 0.5,
+  "t_pre": 3.0,
+  "hold": 3.0,
+  "release": 1.5,
+  "rest": 3.0,
+  "t_ref": 1.5,
+  "pay_flex": 0.35,
+  "pay_lead": 100.0,
+  "t_hold": 0.0,
+  "t_wind": 1.5
+ },
+ "link": {
+  "K1": 40.0,
+  "B1": 0.4,
+  "K2": 15.0,
+  "B2": 0.3,
+  "f_max": 15.0,
+  "dz_on": 0,
+  "dz_gain": 0.7,
+  "v_rate": 0.5
+ },
+ "motion_exp": {
+  "step_deg": 100.0,
+  "steps": 4,
+  "rate": 100.0,
+  "t_hold": 2.0,
+  "t_rest": 2.0,
+  "reps": 5,
+  "f_lim": 4.0,
+  "t_idle": 0.0
+ },
+ "force_exp": {
+  "K": 8.0,
+  "dq_deg": 70.0,
+  "K_max": 20.0,
+  "t_up": 6.0,
+  "t_hold": 2.0,
+  "t_down": 6.0,
+  "t_rest": 3.0,
+  "reps": 5.0,
+  "t_lead": 6.0
+ },
+ "saved": "2026-12-21 00:30:35"
+}
