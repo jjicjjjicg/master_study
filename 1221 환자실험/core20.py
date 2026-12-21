@@ -53,7 +53,11 @@ MAP_VERSION = 20
 T_WIND_MAX = 5.0                   # N  감는 힘 상한(f_cap)으로 넣을 수 있는 가장 큰 값 (12/20 사용자 결정: 상한은 사용자가 정한다. 12/14 · 12/16 실행에서 쓴 값은 3.3~3.5 N)
 F_WARN = g2.T_TAKE_MAX             # 2.0 N  손가락은 2.2 N(검지)~3.3 N(엄지) 부터 움직이기 시작한다 → 상한이 이보다 크면 모터가 손가락을 스스로 움직일 수 있다 (화면에 알림)
 T_HAND_MAX = g2.T_TAKE_MAX         # 2.0 N  '손으로 굽혔다 펴는 측정' 에서 감기는 줄을 당기는 힘의 한계
-CAL_T_MAX = 8.0                    # N  모터 측정에서 당기는 힘으로 넣을 수 있는 가장 큰 값 (1216 의 기본은 5.5, 엄지 6.5)
+CAL_T_MAX = 15.0                   # N  모터 측정에서 당기는 힘으로 넣을 수 있는 가장 큰 값 (1216 의 기본은 5.5, 엄지 6.5)
+                                   #    (12/21 사용자 결정: 8 → 15. 환자 손가락을 다 펴려면 8 N 으로는 모자란다. 상한은 사용자가 정한다. 모터가 낼 수 있는 최대는 16.9 N)
+F_LINK_MAX = 15.0                  # N  연결 힘 상한(f_max)으로 넣을 수 있는 가장 큰 값 (12/21 사용자 결정: 8 (g2.VSD_FMAX) → 15)
+Q_UNDER_MAX = 0.30                 # 굽힘  편 자세 (굽힘 0) 보다 더 펴진 쪽으로 읽고 따라갈 수 있는 가장 큰 폭 (0.30 = 27°. 지도를 끝 쪽 기울기로 이어 붙이는 폭과 같다)
+Q_UNDER_OLD = 0.05                 # 굽힘  12/20 까지의 값 (4.5°)
 SPAN_MIN = c16.ENC_SPAN            # (80°, 40°)  스풀이 이보다 적게 돈 줄은 굽힘을 읽는 데 쓰지 않는다 (FLEX, EXT)
 Q_FULL_NOM = 170.0                 # °  비전 직선을 못 구한 지도에서 '편 자세 근처' 의 비전 각도를 굽힘으로 바꿀 때 쓰는 어림값
 V_REEL = 600.0                     # °/s 감기는 스풀이 이보다 빨리 돌면 '늘어진 줄을 헛감는 중' → 그 표본은 지도에 쓰지 않는다 (1213 기록: 팽팽할 때 150~470, 헛감을 때 1000 이상)
@@ -67,7 +71,7 @@ REF_KO = {None: "없음 → '0점 맞추기'", "cal": "캘리브레이션 그대
 # 슬랙 측정 (모터가 굽혔다 편다 = 1216 의 캘리브레이션 순서).  t_wind 는 예비용 '손으로 굽혔다 펴는 측정' 에서만 쓴다.
 #   모터 측정에서 당기지 않는 줄은 0 N 이다 (힘을 걸어 두면 그 줄이 안 풀려 손가락이 못 움직인다).  t_hold · t_wind 는 예비용 손 측정에서만 쓴다
 CAL_DEFAULT = dict(t_flex=5.5, t_ext=5.5, rate=0.5, t_pre=2.0, hold=3.0, release=1.5, rest=3.0, t_ref=1.5, pay_flex=0.35, pay_lead=100.0, t_hold=0.4, t_wind=1.5)
-CAL_SPEC = [("t_flex", "굽힐 때 최대 힘 [N] (최대 8)"), ("t_ext", "펼 때 최대 힘 [N] (최대 8)"), ("rate", "힘을 올리는 속도 [N/s]"),
+CAL_SPEC = [("t_flex", "굽힐 때 최대 힘 [N] (최대 15)"), ("t_ext", "펼 때 최대 힘 [N] (최대 15)"), ("rate", "힘을 올리는 속도 [N/s]"),
             ("t_pre", "처음에 살살 펴 주는 힘 [N]"), ("hold", "최대 힘에서 버티는 시간 [s]"), ("release", "힘을 내리는 속도 [N/s]"), ("rest", "힘을 내린 뒤 쉬는 시간 [s]"),
             ("t_ref", "기준을 잡을 때 두 줄을 당기는 힘 [N]"), ("pay_flex", "펴는 동안 FLEX 를 풀어 주는 힘 [N] (0 = 안 풂)"), ("pay_lead", "FLEX 가 손가락보다 앞서 풀려도 되는 양 [°]"),
             ("t_hold", "(예비: 손으로 측정) 끌려 나가는 줄 힘 [N]"), ("t_wind", "(예비: 손으로 측정) 감기는 줄 힘 [N] (최대 2)")]
@@ -134,7 +138,9 @@ KST_TAU = 0.15                     # s  늘어난 양을 뺄 때 쓰는 힘은 �
                                    #    그보다 먼저 빼면 읽은 굽힘이 상대에게서 멀어지는 쪽으로 튀어 연결 힘이 더 커진다 (12/20 가상 시험에서 두 장갑이 서로 흔들었음). 늦게 빼면 힘이 잠깐 줄 뿐
 FCC_SLEW = 2.0                     # N/s  '반대쪽 줄이 감기는 만큼 연결 힘에 보태는 양' 이 변하는 속도 상한 (이 힘이 굽힘을 읽는 줄에 걸릴 수 있어서, 급하게 변하면 읽은 굽힘이 흔들린다)
 SENSE_OFF = 0.5                    # 연결 힘이 SENSE_F 의 이 비율 아래로 내려가야 '당기는 줄 없음' 으로 되돌린다 (문턱에서 읽는 줄이 오락가락하지 않게)
-LINK_DEFAULT = dict(K1=5.0, B1=0.3, K2=5.0, B2=0.3, f_max=5.0, dz_on=0, dz_gain=0.7, q_p=0.0, v_rate=0.5)
+LINK_DEFAULT = dict(K1=5.0, B1=0.3, K2=5.0, B2=0.3, f_max=5.0, dz_on=0, dz_gain=0.7, q_p=0.0, v_rate=0.5, q_under=15.0)
+# q_under [°] (12/21 사용자 요청): 굽힘 0 (측정 때의 편 자세) 보다 이만큼 더 펴진 쪽까지 읽고, 상대가 그만큼 더 펴면 따라 편다.  두 장갑 같은 규칙.
+#   환자는 측정 때 손가락이 조금 굽은 채일 수 있다 → 치료사가 더 펴는 쪽으로 움직이면 환자 손가락도 측정 때의 편 자세보다 더 펴지게.  4.5 이하 = 12/20 과 같음
 MT_UP, MT_DOWN, MT_PAY, MT_PAY_V = 3.0, 6.0, 0.5, 600.0      # 모터 확인: 올리는 / 내리는 빠르기 [N/s], 푸는 힘 [N], 푸는 속도 상한 [°/s]
 CAL_MAX_S = 180.0
 # 방향을 아는 문턱. 12/16 실제 기록: 가만히 있을 때 엔코더 속도는 99 % 가 5°/s 아래, 엄지 EXT 스풀은 다 굽혀도 140~160° 만 돈다 (4 초에 굽히면 약 40°/s)
@@ -169,7 +175,7 @@ FX_ON = 0.2                        # N  손끝 힘이 시작 전보다 이만큼
 MX_PAY = 0.5                       # N  움직임 전달 실험에서 스풀을 풀어 주는 힘의 상한
 SIM_SPAN = {"T": (244.0, -162.0), "I": (804.0, -546.0), "M": (647.0, -358.0)}      # 가상 손가락의 스풀이 도는 폭 (FLEX, EXT): 12/16 G1 기록에서 본 값
 # 화면 그래프용 기록 (u.h20, 초당 25 개): 아래 순서의 튜플
-H_T, H_VDEG, H_Q, H_QP, H_FV, H_FK, H_FDZ, H_CF, H_CE, H_AF, H_AE, H_FD, H_ED, H_QV = range(14)
+H_T, H_VDEG, H_Q, H_QP, H_FV, H_FK, H_FDZ, H_CF, H_CE, H_AF, H_AE, H_FD, H_ED, H_QV, H_DIR = range(15)      # H_DIR (12/21): 그때 따르던 지도 ("flex" | "ext") — ④ 탭의 '지나간 길' 그림용
 
 
 # ═══════════════════════════════════════════════════════ 가상 손가락 (장갑 안의 마찰을 넣은 것)
@@ -184,6 +190,7 @@ def install_sim3():
 
     class SimRig3(sd.SimRig):
         IS3, FRICS, FPATH, STR_S, STR_F = True, (0.25, 0.06), (0.5, 0.6), 25.0, 15.0
+        QMIN, NEG_K = 0.0, 12.0                               # (12/21 시험용) 굽힘의 아래 끝 / 0 아래에서 되돌리는 힘 [N/굽힘].  QMIN 을 음수로 주면 편 자세보다 더 펴질 수 있는 손가락
 
         def __init__(self, finger, human):
             super().__init__(finger, human)
@@ -224,14 +231,16 @@ def install_sim3():
                     if tgt is not None:
                         F += max(-8.0, min(8.0, 40.0 * (tgt - self.q) - 2.0 * self.qd))
                 F -= 0.6 + 1.5 * self.q                           # 펴지려는 힘
+                if self.q < 0.0:
+                    F += 0.6 + (self.NEG_K - 1.5) * -self.q       # 0 아래: 저절로 펴지지 않고, 더 펴려면 힘이 든다
                 F -= 1.0 * self.qd
                 if abs(self.qd) < 1e-3 and abs(F) < 0.8:
                     self.qd = 0.0
                 else:
                     F -= math.copysign(0.8, self.qd if self.qd else F)
                     self.qd += 5.0 * F * h
-                self.q = max(0.0, min(1.0, self.q + self.qd * h))
-                if self.q in (0.0, 1.0):
+                self.q = max(self.QMIN, min(1.0, self.q + self.qd * h))
+                if self.q in (self.QMIN, 1.0):
                     self.qd = 0.0
             for i, m in enumerate((self.f.flex, self.f.ext)):
                 m.deg_raw = self.th[i] * getattr(m, "enc_sign", 1)
@@ -736,6 +745,7 @@ class Unit20(c16.Unit):
         self.seen_t = 0.0                                     # 비전이 끊기지 않고 보인 시간
         self.tn, self.t_deg = [0.0, 0.0], [None, None]        # 줄마다: 걸려 있다고 보는 힘 [N] (그만큼 줄이 늘어나 있다) / 지난 주기의 엔코더
         self.rk, self.roff = None, 0.0                        # 지금 굽힘을 읽는 줄 (손가락에 끌려 나가는 줄) / 읽는 줄이 바뀔 때 이어 붙인 양
+        self.qun = getattr(self, "qun", Q_UNDER_OLD)          # (12/21) 굽힘 0 아래로 읽고 따라가는 폭 (step_run 이 화면 값으로 넣는다)
         self.dr_t, self.dr_age = [0.0, 0.0], [9.0, 9.0]       # 줄마다: 끌려 나가고 있는 시간 / 마지막으로 끌려 나간 뒤 지난 시간
         self.ki = [0.0, 0.0]                                  # 줄마다: 늘어진 줄을 거두려고 천천히 올린 힘 [N]
         self.hd_t = [0.0, 0.0]                                # 줄마다: 세게 당겨진 채 멈춰 있는 시간
@@ -888,7 +898,7 @@ class Unit20(c16.Unit):
             else:
                 if self.t_deg[i] is not None and d < self.t_deg[i]:       # 스풀이 되돌아간 만큼 줄의 힘이 빠졌다
                     self.tn[i] = max(0.0, self.tn[i] - (self.t_deg[i] - d) / k)
-                self.tn[i] = clamp(max(self.tn[i], self.tot[i]), 0.0, g2.VSD_FMAX)       # 모터가 거는 힘보다 작을 수는 없다 (힘을 빼도 스풀이 그 자리에 있으면 줄의 힘은 남아 있다)
+                self.tn[i] = clamp(max(self.tn[i], self.tot[i]), 0.0, F_LINK_MAX)       # 모터가 거는 힘보다 작을 수는 없다 (힘을 빼도 스풀이 그 자리에 있으면 줄의 힘은 남아 있다)
             self.t_deg[i] = d
             if ok[i]:
                 rd[i] = map_inv(line_of(m, i, "drag"), d - k * self.tn[i], self.q)
@@ -908,6 +918,11 @@ class Unit20(c16.Unit):
         self.qL, self.qU = qL, qU
         if qL > qU:                                           # 두 줄이 서로 안 맞는다 (시작 자세가 편 자세가 아니었거나, 두 줄이 함께 세게 감겨 있다) → 가운데
             qL = qU = 0.5 * (qL + qU)
+        if self.qun > Q_UNDER_OLD and qU < -Q_UNDER_OLD:
+            # (12/21) 굽힘 0 아래는 FLEX 줄이 손가락에 끌려 나간 양으로만 읽는다 — 두 장갑 같은 규칙.  EXT 줄은 0 아래로 밀어 내리지 않는다 (예전의 −4.5° 까지만):
+            #   EXT 스풀은 도는 폭이 작아 (환자 장갑: 굽힘 90° 에 135~390°) 줄이 1 N 에 늘어나는 몫 (14~34°) 만으로도 10~23° 가 더 펴진 것처럼 읽힌다
+            qU = -Q_UNDER_OLD
+            qL = min(qL, qU)
         q0 = self.q
         qn = q0
         dF, dE = self.dr_t[0] >= DRAG_S and ok[0], self.dr_t[1] >= DRAG_S and ok[1]
@@ -929,7 +944,7 @@ class Unit20(c16.Unit):
         self.seen_t = self.seen_t + dt if qv == qv else 0.0
         if self.seen_t >= PV_SEEN and qL <= qv <= qU and abs(qv - qn) <= PV_GATE:
             qn += (qv - qn) * min(1.0, dt / PV_TAU)
-        self.q = clamp(q0 + clamp(qn - q0, -VQ_RATE * dt, VQ_RATE * dt), -0.05, 1.05)
+        self.q = clamp(q0 + clamp(qn - q0, -VQ_RATE * dt, VQ_RATE * dt), -self.qun, 1.05)      # (12/21) 아래 끝: −0.05 → 화면의 q_under
         dq = self.q - q0
         self.qd += min(1.0, dt / 0.05) * (clamp(dq / max(dt, 1e-4), -QD_MAX, QD_MAX) - self.qd)
         p = self.pull if self.pull is not None else ((1 - self.rk) if self.rk is not None else None)     # 지금 감기는 쪽 줄 (화면 · 기록용): 연결 힘이 당기는 줄, 없으면 끌려 나가는 줄의 반대쪽
@@ -1115,7 +1130,7 @@ class Unit20(c16.Unit):
         pay = min(max(0.0, P["u_pay"]), DRV_PAY)
         cap = clamp(P["f_cap"], 0.2, T_WIND_MAX)
         qth = P["qd_th"]
-        q = clamp(self.q, 0.0, 1.0)
+        q = clamp(self.q, -self.qun if self.qun > Q_UNDER_OLD else 0.0, 1.0)      # (12/21) 0 아래에서는 지도를 끝 쪽 기울기로 이어 붙인 자리
         pu = self.pull
         a = abs(self.fv)
         self.pid = True
@@ -1207,7 +1222,7 @@ class Unit20(c16.Unit):
         F = Fk = add = 0.0
         eng, slew = (SOFT_ENG, SOFT_SLEW) if self.soft else (c16.F_ENG, g2.VSD_SLEW)      # 힘 전달 실험만 옛 값 (0.4 N, 40 N/s)
         if self.link is not None and level > 0.0:
-            lim = min(g2.VSD_FMAX, L["f_max"])
+            lim = min(F_LINK_MAX, L["f_max"])
             K, B = self.kb or (L["K1"], L["B1"])
             if self.link_ok:
                 dq = self.link[0] - self.q
@@ -1266,12 +1281,13 @@ class Unit20(c16.Unit):
         self.T_comp = 0.0
         if self.link is not None and level > 0.0:
             K, B = self.kb or (L["K1"], L["B1"])
-            ref = clamp(self.link[0], 0.0, 1.0)               # 지도의 범위 안에서만 따라간다
+            under = self.qun if self.qun > Q_UNDER_OLD else 0.0
+            ref = clamp(self.link[0], -under, 1.0)            # 지도의 범위 (+ 화면에서 허용한 '더 펴진 쪽') 안에서만 따라간다
             dq = ref - self.q
             dq = 0.0 if abs(dq) <= DRV_DB else dq - math.copysign(DRV_DB, dq)
             self.F_raw = K * dq + B * (self.link[1] - self.qd)
             p = 0 if self.F_raw > 0.0 else 1
-            lim = min(g2.VSD_FMAX, L["f_max"], cal_force(m, p))
+            lim = min(F_LINK_MAX, L["f_max"], cal_force(m, p))
             Fk = clamp(level * self.F_raw, -lim, lim)
             if L["dz_on"] and Fk != 0.0:
                 T = tq_force(m, p, mt[p].deg)
@@ -1285,7 +1301,8 @@ class Unit20(c16.Unit):
             sp = self.qd if p == 0 else -self.qd              # 당기는 쪽으로 움직이는 빠르기
             F *= clamp(1.0 - (sp - DRV_QV[0]) / (DRV_QV[1] - DRV_QV[0]), 0.0, 1.0)
             lw = line_of(m, p, "wind")
-            F *= clamp(1.0 - (mt[p].deg - max(lw[0], lw[-1]) - DRV_END[0]) / (DRV_END[1] - DRV_END[0]), 0.0, 1.0)
+            end = max(map_ext(lw, -under), lw[-1]) if under else max(lw[0], lw[-1])      # (12/21) 펴는 쪽 끝은 허용한 만큼 더 편 자리
+            F *= clamp(1.0 - (mt[p].deg - end - DRV_END[0]) / (DRV_END[1] - DRV_END[0]), 0.0, 1.0)
             # 쉬기: 꽤 당기는데 스풀이 더 안 감긴다 → 힘을 낮춘다 (스풀은 그 자리에 있다)
             d, a0 = mt[p].deg, abs(self.fv)
             if self.pl != p or self.stall_deg is None or a0 < 0.5 or d - self.stall_deg >= DRV_STALL[3]:
@@ -1454,11 +1471,12 @@ class Core20(c16.Core):
         u.dz_src = ("이 지도에서 잰 값 (" + "·".join(got) + ")" + ("" if len(got) == 2 else ", 나머지는 기본값")) if got else "기본값 (12/08 건강인)"
 
     def log_stem(self, name):
-        """기록 파일 이름 (확장자 없이):  <탭 이름>_<사용자>_trial_<n>     예) 자유움직임_P1_trial_3
+        """기록 파일 이름 (확장자 없이):  <탭 이름>_<사용자>_trial_<n>_<날짜>_<시각>     예) 자유움직임_P1_trial_3_20261221_160512
+        (12/21 사용자 요청: 이름에 날짜와 시작 시각을 넣는다.  번호는 예전 이름 (날짜 없는 것) 까지 함께 세어 이어 간다)
         n = 그 사용자 폴더에 있는 같은 탭 기록의 가장 큰 번호 + 1 (프로그램을 껐다 켜도, 날짜가 바뀌어도 이어서 센다 → 덮어쓰지 않는다). 이름 칸이 비면 noname."""
         tab = next((v for k, v in LOG_NAMES if name.startswith(k)), name)
         who = self.session or "noname"
-        pat = re.compile("^" + re.escape(f"{tab}_{who}_trial_") + r"(\d+)\.csv$")
+        pat = re.compile("^" + re.escape(f"{tab}_{who}_trial_") + r"(\d+)(?:_\d{8}_\d{6})?\.csv$")
         n = 0
         try:
             for fn in os.listdir(self.log_dir):
@@ -1467,8 +1485,9 @@ class Core20(c16.Core):
                     n = max(n, int(m.group(1)))
         except OSError:
             pass
-        self.log_info = dict(tab=tab, trial=n + 1, inner_name=name, started=time.strftime("%Y-%m-%d %H:%M:%S"))
-        return f"{tab}_{who}_trial_{n + 1}"
+        now = time.localtime()
+        self.log_info = dict(tab=tab, trial=n + 1, inner_name=name, started=time.strftime("%Y-%m-%d %H:%M:%S", now))
+        return f"{tab}_{who}_trial_{n + 1}_" + time.strftime("%Y%m%d_%H%M%S", now)
 
     def open_log(self, name, header):
         """모든 기록의 뒤쪽에 '시스템 값 전체' (sys_…) 를 붙인다: 모든 손가락의 엔코더 · 모터 지령 · 실제 출력 · 전압 · 비전 등."""
@@ -1530,7 +1549,7 @@ class Core20(c16.Core):
                                               follow=dict(deadband=c16.FOLLOW_DB, stall_s=c16.FOLLOW_TAUT_S, stall_v=c16.TAUT_V, lower_back=c16.OFF_BACK,
                                                           lower_forget=c16.OFF_FORGET, lower_max=c16.OFF_MAX, drag_v=c16.DRAG_V, v_wind=c16.V_WIND, v_pay=c16.V_PAY,
                                                           fric=(g2.FRIC_FLEX, g2.FRIC_EXT)),
-                                              link_deadband=g2.VSD_DB, link_force_max=g2.VSD_FMAX, link_slew=g2.VSD_SLEW),
+                                              link_deadband=g2.VSD_DB, link_force_max=F_LINK_MAX, q_under_max=Q_UNDER_MAX, link_slew=g2.VSD_SLEW),
                                loadcell=(dict(port=getattr(self.lc, "port", None), N_per_mV=getattr(self.lc, "k", None), zero_mV=getattr(self.lc, "zero", None),
                                               fake=getattr(self.lc, "fake", None)) if self.lc is not None else None),
                                log_error=getattr(self, "_sys_err", ""),
@@ -2363,6 +2382,7 @@ class Core20(c16.Core):
                 fx.update(ph="wait", t=0.0)
                 self.msg = "힘 전달 실험 준비 — 손가락 힘은 빼고 가만히"
         for u in us:
+            u.qun = clamp(float(L.get("q_under", 0.0)) / Q_DEG, Q_UNDER_OLD, Q_UNDER_MAX)      # (12/21) 굽힘 0 아래로 허용하는 폭: 두 장갑 같은 값
             u.control_a(P, dt, u.vok)
             u.link_ok = u.q_ok
         kind = self.link_kind
@@ -2377,7 +2397,7 @@ class Core20(c16.Core):
             if kind == "pair":
                 for a, b in self.pairs:                       # a = 치료사, b = 환자.  두 쪽 모두 같은 식: 상대의 굽힘을 REF_TAU 로 고르고 REF_RATE 보다 빨리 움직이지 않게 한 값을 목표로
                     for u in (a, b):
-                        stp = clamp((clamp(u.q, 0.0, 1.0) - u.qr) * min(1.0, dt / REF_TAU), -REF_RATE * dt, REF_RATE * dt) if u.q_ok else 0.0
+                        stp = clamp((clamp(u.q, -(u.qun if u.qun > Q_UNDER_OLD else 0.0), 1.0) - u.qr) * min(1.0, dt / REF_TAU), -REF_RATE * dt, REF_RATE * dt) if u.q_ok else 0.0      # (12/21) 0 아래도 상대에게 전한다
                         u.qr += stp
                         u.qrd += min(1.0, dt / 0.1) * (stp / max(dt, 1e-4) - u.qrd)
                     a.link, b.link = (b.qr, b.qrd), (a.qr, a.qrd)
@@ -2792,5 +2812,5 @@ class Core20(c16.Core):
                 on = run and u in self.active
                 u.h20.append((self.clock, u.vis.deg if u.vok else NAN, u.q if on else NAN, u.link[0] if (on and u.link) else NAN,
                               u.fv if on else 0.0, u.F_k if on else 0.0, u.F_dz if on else 0.0, u.cmd[0] if on else 0.0, u.cmd[1] if on else 0.0,
-                              u.f.flex.applied_N, u.f.ext.applied_N, u.f.flex.deg, u.f.ext.deg, u.qv if on else NAN))
+                              u.f.flex.applied_N, u.f.ext.applied_N, u.f.flex.deg, u.f.ext.deg, u.qv if on else NAN, u.dir if on else None))
         return True

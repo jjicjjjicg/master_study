@@ -2,3 +2,5 @@
 # Camera videos of participants' hands (logs_*/<code>/vision/*/screen.mp4) also stay local: *.mp4 is ignored at the repository root.
 sim_out/
 ui_test*/
+# videos made by make_map_video.py show participants' hands: local only
+영상/

@@ -44,12 +44,18 @@ def deg_txt(q, unit="°"):
 
 
 # ═══════════════════════════════════════════════════════ 그리기
-def draw_maps(cv, x0, y0, w, h, m, pts=None, live=None, small=False):
+def draw_maps(cv, x0, y0, w, h, m, pts=None, live=None, small=False, trail=None, tx=0):
     """지도 두 칸.  왼쪽 = 굽힘 지도 (굽히는 동안), 오른쪽 = 폄 지도 (펴는 동안).  가로 = 굽힘 [°], 세로 = 엔코더 (스풀 각도) [°].  초록 = FLEX 줄, 빨강 = EXT 줄.
     m    : 지도 (없으면 None)
     pts  : 측정 점 [(방향, 굽힘 q, FLEX°, EXT°)]
-    live : 지금 위치 (굽힘 q, FLEX°, EXT°, 방향)  → 지금 방향의 칸에 굵은 테두리와 채운 점, 다른 칸에는 빈 점"""
+    live : 지금 위치 (굽힘 q, FLEX°, EXT°, 방향)  → 지금 방향의 칸에 굵은 테두리와 채운 점, 다른 칸에는 빈 점
+    trail: (12/21) 지나간 길 [[방향, [(엔코더로 읽은 굽힘 q, 비전이 본 굽힘 q, FLEX°, EXT°), ...]], ...]  → 그 방향의 칸에 가는 진한 선.  tx = 가로축으로 쓸 것 (0 = 엔코더로 읽은 굽힘, 1 = 비전)"""
     vals = []
+    if trail:
+        for _d, ps in trail:
+            for p in ps:
+                vals.append(p[2])
+                vals.append(p[3])
     if m:
         for k in ("flex_F", "flex_E", "ext_F", "ext_E"):
             vals += list(m[k])
@@ -71,7 +77,7 @@ def draw_maps(cv, x0, y0, w, h, m, pts=None, live=None, small=False):
         cv.create_rectangle(xa, y0, xa + pw, y0 + h, outline=COL["target"] if act else "#bbbbbb", width=2 if act else 1, fill="white")
         cv.create_text(xa + 2, y0 - 9, text=title + ("  ◀ 지금" if act else ""), anchor="w", font=(FONT, 9, "bold" if act else "normal"),
                        fill=COL["target"] if act else COL["sub"])
-        X = lambda q, xa=xa: xa + pw * (clamp(q, -0.08, 1.12) + 0.08) / 1.2          # noqa: E731
+        X = lambda q, xa=xa: xa + pw * (clamp(q, -0.32, 1.12) + 0.32) / 1.44         # noqa: E731   (12/21: 왼쪽 끝 −7° → −29°. 굽힘 0 아래로 더 펴진 것도 보이게)
         Y = lambda v: y0 + h - h * (clamp(v, lo, hi) - lo) / (hi - lo)               # noqa: E731
         if lo < 0.0 < hi:
             cv.create_line(xa, Y(0.0), xa + pw, Y(0.0), fill="#e0e0e0")
@@ -92,13 +98,80 @@ def draw_maps(cv, x0, y0, w, h, m, pts=None, live=None, small=False):
                     cv.create_rectangle(x - 1, Y(p[2]) - 1, x + 1, Y(p[2]) + 1, outline="", fill="#9ccc9c")
                     cv.create_rectangle(x - 1, Y(p[3]) - 1, x + 1, Y(p[3]) + 1, outline="", fill="#e6a5a5")
         if m:
-            cv.create_line(*[c for q, v in zip(C.QS, m[kf]) for c in (X(q), Y(v))], fill=COL["flex"], width=2)
-            cv.create_line(*[c for q, v in zip(C.QS, m[ke]) for c in (X(q), Y(v))], fill=COL["ext"], width=2)
+            lw = 4 if trail is not None else 2            # 지나간 길을 그릴 때는 지도 선을 굵고 연하게, 그 위에 길을 가늘고 진하게
+            cv.create_line(*[c for q, v in zip(C.QS, m[kf]) for c in (X(q), Y(v))], fill=TRAIL_COL[0] if trail is not None else COL["flex"], width=lw)
+            cv.create_line(*[c for q, v in zip(C.QS, m[ke]) for c in (X(q), Y(v))], fill=TRAIL_COL[1] if trail is not None else COL["ext"], width=lw)
+        if trail:
+            for td, ps in trail:
+                if td != d:
+                    continue
+                cf, ce = [], []
+                for p in ps + [None]:                         # 가로축 값이 없는 곳 (비전이 안 보인 동안) 에서 선을 끊는다
+                    if p is None or p[tx] != p[tx]:
+                        if len(cf) >= 4:
+                            cv.create_line(*cf, fill=TRAIL_COL[2], width=1)
+                            cv.create_line(*ce, fill=TRAIL_COL[3], width=1)
+                        cf, ce = [], []
+                        continue
+                    x = X(p[tx])
+                    cf += [x, Y(p[2])]
+                    ce += [x, Y(p[3])]
         if live and live[0] == live[0]:
             x = X(live[0])
             cv.create_line(x, y0 + 1, x, y0 + h - 1, fill="#bbbbbb", dash=(2, 3))
             for v, col in ((live[1], COL["flex"]), (live[2], COL["ext"])):
                 cv.create_oval(x - 5, Y(v) - 5, x + 5, Y(v) + 5, outline="#111111", width=2, fill=col if act else "white")
+
+
+TRAIL_COL = ("#a5d6a7", "#ef9a9a", "#1b5e20", "#b71c1c")      # 지나간 길을 그릴 때: 지도 선 FLEX · EXT (연하게), 지나간 길 FLEX · EXT (진하게)
+
+
+class Trail:
+    """(12/21) ④ 탭: 움직이는 동안 지나간 길.  손가락마다 [방향, [(엔코더로 읽은 굽힘, 비전이 본 굽힘, FLEX°, EXT°), ...]] 토막의 목록.
+    core 의 화면용 기록 (u.h20, 초당 25 개) 에서 새로 들어온 것만 덧붙인다.  화면에 그리는 것일 뿐이고, 같은 값은 기록 파일 (자유움직임_….csv) 에 초당 약 77 개로 모두 남는다."""
+    MAX = 6000                                             # 손가락마다 남겨 둘 점의 수 (넘으면 가장 오래된 토막부터 버린다)
+    DQ, DE = 0.003, 3.0                                    # 굽힘 · 엔코더가 이만큼 바뀌어야 점을 더한다 (멈춰 있는 동안 점이 쌓이지 않게)
+
+    def __init__(self):
+        self.seg, self.t, self.n, self.turns = {}, {}, {}, {}
+
+    def clear(self):
+        self.seg, self.n, self.turns = {}, {}, {}             # self.t (어디까지 읽었는지) 는 둔다 → 지운 뒤에는 그다음 것부터 그린다
+
+    def feed(self, u):
+        k = u.key
+        segs = self.seg.setdefault(k, [])
+        t0 = self.t.get(k, -1.0)
+        for r in list(u.h20):
+            if r[C.H_T] <= t0:
+                continue
+            t0 = r[C.H_T]
+            d, q = r[C.H_DIR], r[C.H_Q]
+            if q != q or d not in ("flex", "ext"):             # 움직이는 중이 아님 → 토막을 끊는다
+                if segs and segs[-1][1]:
+                    segs.append([None, []])
+                continue
+            qv = r[C.H_QV] if r[C.H_VDEG] == r[C.H_VDEG] else NAN      # 비전이 안 보인 동안의 값은 쓰지 않는다
+            p = (q, qv, r[C.H_FD], r[C.H_ED])
+            if not segs or segs[-1][0] != d:
+                if segs and not segs[-1][1]:
+                    segs.pop()
+                elif segs and segs[-1][0] in ("flex", "ext"):
+                    self.turns[k] = self.turns.get(k, 0) + 1
+                segs.append([d, [p]])
+                self.n[k] = self.n.get(k, 0) + 1
+                continue
+            o = segs[-1][1][-1]
+            if (abs(p[0] - o[0]) >= self.DQ or abs(p[2] - o[2]) >= self.DE or abs(p[3] - o[3]) >= self.DE
+                    or (p[1] == p[1]) != (o[1] == o[1]) or (p[1] == p[1] and abs(p[1] - o[1]) >= self.DQ)):
+                segs[-1][1].append(p)
+                self.n[k] = self.n.get(k, 0) + 1
+        self.t[k] = t0
+        while self.n.get(k, 0) > self.MAX and len(segs) > 1:
+            self.n[k] -= len(segs.pop(0)[1])
+
+    def get(self, key):
+        return self.seg.get(key, [])
 
 
 def live_points(rows):
@@ -615,8 +688,27 @@ class TabFree(Tab):
         row = ttk.Frame(left)
         row.pack(anchor="w")
         ttk.Button(row, text="0점 지우기 (12/20 처럼 시작할 때 편 자세로)", command=self.unzero).pack(side="left", padx=2)
+        # (12/21) 지나간 길: 움직이는 동안 굽힘 → 엔코더 값이 지나간 자리를 지도 그림 위에 계속 그린다 (화면 표시만. 제어와 기록은 그대로)
+        self.trail = Trail()
+        self.trail_on = tk.BooleanVar(value=False)
+        self.trail_x = tk.StringVar(value="enc")
+        self.was_run = False
+        row = ttk.Frame(left)
+        row.pack(anchor="w", pady=(6, 0))
+        tk.Checkbutton(row, text="지나간 길 그리기 (굽힘 → 엔코더)", variable=self.trail_on, indicatoron=False, font=(FONT, 10, "bold"), padx=8, pady=4,
+                       selectcolor="#ffe082").pack(side="left", padx=2)
+        ttk.Button(row, text="길 지우기", command=self.trail.clear).pack(side="left", padx=2)
+        row = ttk.Frame(left)
+        row.pack(anchor="w")
+        ttk.Label(row, text="가로축:", font=(FONT, 9)).pack(side="left", padx=(4, 2))
+        ttk.Radiobutton(row, text="엔코더로 읽은 굽힘 (제어가 쓰는 값)", variable=self.trail_x, value="enc").pack(side="left")
+        ttk.Radiobutton(row, text="비전이 본 굽힘", variable=self.trail_x, value="vis").pack(side="left", padx=6)
         ttk.Label(left, justify="left", font=(FONT, 9), foreground=COL["sub"], wraplength=440, text=(
             "순서: 지도 고르기 → (값 조정 · 적용) → 손가락을 쫙 편 채 '움직임 시작' → 정지      (0점 맞추기는 골라서 씁니다)\n"
+            "· (12/21) '지나간 길 그리기' 를 켜면 굽혔다 폈다 하는 동안 엔코더 값이 지나간 자리가 지도 그림 위에 가는 진한 선으로 쌓입니다 (연한 굵은 선 = 지도). "
+            "여러 번 반복한 선이 서로 겹치면 반복해도 같은 값이 나오는 것입니다. '움직임 시작' 을 새로 누르면 지워집니다. 값은 켜든 끄든 기록 파일 (자유움직임_….csv) 에 모두 남습니다.\n"
+            "  가로축 '엔코더로 읽은 굽힘' 에서는 손가락에 끌려 나가는 쪽 줄이 늘 지도 선 위에 있습니다 (그 줄로 굽힘을 읽기 때문) → 볼 것은 감기는 쪽 줄입니다. "
+            "'비전이 본 굽힘' 은 엔코더와 따로 잰 값이라 두 줄 모두 볼 수 있지만, 비전이 잘 보일 때만 믿을 수 있습니다.\n"
             "· (12/21) '0점 맞추기' 를 누르면 비전이 본 굽힘에 맞게 손가락마다 엔코더를 옮기고, 그 뒤의 시작은 그 엔코더를 그대로 씁니다 (시작할 때 편 자세로 다시 맞추지 않음). "
             "누르지 않았거나 '0점 지우기' 를 누르면 아래 12/20 방식 그대로입니다. 비전에 안 보였거나 지도에 비전 값이 없는 손가락은 12/20 방식으로 남습니다.\n"
             "· (12/20 밤) '움직임 시작' 을 누르면 항상, 줄을 팽팽하게 한 그 자세를 편 자세로 보고 엔코더를 지도에 맞춥니다 (3~4 초. 비전 안 씀). "
@@ -662,6 +754,16 @@ class TabFree(Tab):
         us = [u for u in core.units.values() if self.app.use[u.key].get()] or list(core.units.values())
         if run:
             us = list(core.active)
+        if run and not self.was_run:                          # 새로 시작 → 지나간 길을 지운다 (0점이 달라질 수 있다)
+            self.trail.clear()
+        self.was_run = run
+        tr_on = self.trail_on.get()
+        for u in core.units.values():                         # 끈 동안에도 '어디까지 읽었는지' 는 따라간다 → 켠 뒤의 것만 그린다
+            if tr_on:
+                self.trail.feed(u)
+            elif u.h20:
+                self.trail.t[u.key] = u.h20[-1][C.H_T]
+        tx = 1 if self.trail_x.get() == "vis" else 0
         rh = clamp((H - 10) / max(1, len(us)), 104, 300)
         cw = max(150, int(W * 0.26))                           # 오른쪽 시간 그래프의 폭
         y = 6
@@ -678,16 +780,21 @@ class TabFree(Tab):
                 e = u.e[w]
                 cv.create_text(W - 8, y + 10, anchor="e", font=(FONT, 9), fill=COL["sub"],
                                text=f"굽힘: {rd} · 감기는 줄이 목표까지 남은 각도 {'—' if e != e else f'{e:+.0f}°'} (평균 {rm})")
-                live = (u.q, u.f.flex.deg, u.f.ext.deg, u.dir)
+                live = (u.qv if (tx and u.vok) else (NAN if tx else u.q), u.f.flex.deg, u.f.ext.deg, u.dir)
             else:
                 t, col = REF_SHORT[u.ref] if u.m else ("지도를 고르세요", COL["bad"])
                 cv.create_text(152, y + 10, anchor="w", font=(FONT, 10), fill=col, text=t + ("   줄을 팽팽하게 하는 중" if (run and u in core.active) else ""))
                 live = None
-            draw_maps(cv, 40, y + 36, W - 56 - cw - 30, rh - 62, u.m, live=live, small=rh < 150)
+            tr = self.trail.get(u.key) if tr_on else None
+            if tr_on:
+                cv.create_text(40, y + rh - 8, anchor="w", font=(FONT, 8), fill=COL["sub"],
+                               text=f"지나간 길: 방향을 바꾼 횟수 {self.trail.turns.get(u.key, 0)} · 가로축 = " + ("비전이 본 굽힘" if tx else "엔코더로 읽은 굽힘")
+                                    + "   (연한 굵은 선 = 지도, 진한 가는 선 = 지나간 길)")
+            draw_maps(cv, 40, y + 36, W - 56 - cw - 30, rh - 62, u.m, live=live, small=rh < 150, trail=tr, tx=tx)
             hist = list(u.h20)[::2]
             GA.chart(cv, W - cw - 8, y + 36, cw, rh - 62,
                      [([(r[C.H_T], r[C.H_QV] * Q_DEG) for r in hist], "#90caf9", 1, None), ([(r[C.H_T], r[C.H_Q] * Q_DEG) for r in hist], COL["now"], 2, None)],
-                     core.clock, 20.0, -10.0, 100.0, title="굽힘 [°]  (하늘 = 비전)", labels=("-10", "100"), zero=0.0)
+                     core.clock, 20.0, -30.0, 100.0, title="굽힘 [°]  (하늘 = 비전)", labels=("-30", "100"), zero=0.0)
             y += rh
 
 
@@ -713,7 +820,8 @@ class TabLink(Tab):
         fr.pack(anchor="w", fill="x", pady=4)
         spec = [("K1", "K — 내 장갑이 받는 힘 (양방향: 환자 장갑) [N]"), ("B1", "B — 내 장갑 (양방향: 환자 장갑) [N·s]"),
                 ("K2", "K — 상대 장갑이 받는 힘 (양방향: 치료사 장갑) [N]"), ("B2", "B — 상대 장갑 (양방향: 치료사 장갑) [N·s]"),
-                ("f_max", "연결 힘 상한 [N] (측정 때의 최대 힘도 넘지 않음)"), ("dz_gain", "보상 비율 (0~1): 그 자세에서 측정 때 든 힘의 이 비율")]
+                ("f_max", "연결 힘 상한 [N] (최대 15. 측정 때의 최대 힘도 넘지 않음)"), ("dz_gain", "보상 비율 (0~1): 그 자세에서 측정 때 든 힘의 이 비율"),
+                ("q_under", "굽힘 0 보다 더 펴지게 허용 [°] (0~27. 두 장갑 같음. 0 = 12/20 처럼)")]
         self.apply0, self.reset = self.grid(fr, spec, core.L, "연결 값")
         self.dz = tk.BooleanVar(value=bool(core.L["dz_on"]))
         ttk.Checkbutton(fr, text="비선형성 보상 켜기 (두 장갑 같은 규칙: 자세마다 측정 때 든 힘의 일부를 더함. 손가락이 연결 힘을 거슬러 움직이는 동안은 뺌)", variable=self.dz).grid(row=len(spec), column=0, columnspan=2, sticky="w")
@@ -874,7 +982,7 @@ class TabLink(Tab):
             hist = list(u.h20)[::2]
             GA.chart(cv, x1 + 28, y + 22, cw, rh - 40,
                      [([(r[C.H_T], r[C.H_QP] * Q_DEG) for r in hist], COL["target"], 2, (5, 3)), ([(r[C.H_T], r[C.H_Q] * Q_DEG) for r in hist], COL["now"], 2, None)],
-                     core.clock, 20.0, -10.0, 100.0, title="굽힘 [°]", labels=("-10", "100"), zero=0.0)
+                     core.clock, 20.0, -30.0, 100.0, title="굽힘 [°]", labels=("-30", "100"), zero=0.0)
             GA.chart(cv, x1 + 28 + cw + 32, y + 22, cw - 8, rh - 40,
                      [([(r[C.H_T], r[C.H_FDZ]) for r in hist], "#8e24aa", 2, None), ([(r[C.H_T], r[C.H_FK]) for r in hist], COL["target"], 2, None)],
                      core.clock, 20.0, -fmax, fmax, title="힘 [N]", labels=(f"{-fmax:.0f}", f"{fmax:.0f}"), zero=0.0)
@@ -1240,7 +1348,7 @@ class TabForce(ExpTab):
         self.solo_lbl.pack(fill="x")
         ttk.Label(lb, font=(FONT, 8), foreground=COL["sub"], justify="left", wraplength=440,
                   text="모터 제어와 상관없이 로드셀 값만 파일로 남깁니다 (맨손 · 장갑만 낀 조건용). 다른 탭에서 움직이는 동안에도 계속 기록합니다. "
-                       "파일: 기록 폴더의 로드셀_<조건>_<이름>_trial_<번호>.csv").pack(anchor="w")
+                       "파일: 기록 폴더의 로드셀_<조건>_<이름>_trial_<번호>_<날짜>_<시각>.csv").pack(anchor="w")
         self.solo_meta, self.solo_last = None, ""
 
     def solo_path(self, cond):
@@ -1251,13 +1359,13 @@ class TabForce(ExpTab):
         d = core.log_dir
         os.makedirs(d, exist_ok=True)
         stem = f"로드셀_{cond}_{core.session or 'noname'}_trial_"
-        pat = re.compile("^" + re.escape(stem) + r"(\d+)\.csv$")
+        pat = re.compile("^" + re.escape(stem) + r"(\d+)(?:_\d{8}_\d{6})?\.csv$")
         n = 0
         for fn in os.listdir(d):
             m = pat.match(fn)
             if m:
                 n = max(n, int(m.group(1)))
-        return os.path.join(d, f"{stem}{n + 1}.csv")
+        return os.path.join(d, f"{stem}{n + 1}_" + time.strftime("%Y%m%d_%H%M%S") + ".csv")       # (12/21) 이름에 날짜와 시각
 
     def solo(self):
         core = self.core
@@ -1409,7 +1517,7 @@ class TabForce(ExpTab):
             peak = (P["K"] if mode == "dq" else P["K_max"]) * max(0.0, P["dq_deg"] / Q_DEG - 0.02)
         except (KeyError, TypeError):
             peak = NAN
-        lim = min(C.g2.VSD_FMAX, L["f_max"])
+        lim = min(C.F_LINK_MAX, L["f_max"])
         et = f"가장 클 때의 양방향 지령 ≈ {peak:.1f} N  ('적용' 한 값 기준,  연결 힘 상한 {lim:g} N)" + ("\n상한에 걸립니다 → 값을 줄이거나 ⑤ 탭에서 상한을 올리세요" if peak > lim else "")
         if self.exp_lbl.cget("text") != et:
             self.exp_lbl.config(text=et, fg=COL["bad"] if peak > lim else COL["sub"])
